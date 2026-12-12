@@ -1,32 +1,66 @@
-/* Pocket Lab — Tracker: saves every hand you play, computes PokerTracker-style
-   stats, finds leaks, and reviews each decision. Load AFTER bots.js. */
+/* Pocket Lab — Tracker v2.  Load AFTER bots.js.
+   - Live odds box on your turn: pot odds, required equity, your equity, outs and the chance to hit them.
+   - Every hand is saved (browser localStorage) and can be replayed on a full-screen History page.
+   - Stats, leak finder, and per-decision review (PokerTracker style). */
 (function(){
 "use strict";
-const PL=window.PL=window.PL||{},KEY="pocketlab.hands.v1",CAP=1000,SESSION=Date.now();
-const ct=c=>c.r+c.s,card=s=>({r:s[0],s:s[1]});
+const PL=window.PL=window.PL||{},KEY="pocketlab.hands.v1",CAP=800,SESSION=Date.now();
+const ct=c=>c.r+c.s,card=s=>({r:s[0],s:s[1]}),$i=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
-let hands=[],rec=null,tab="stats",openId=null,scope="session";
+let hands=[],rec=null,tab="hands",sel=null,step=0,scope="all",showAll=true;
 try{hands=JSON.parse(localStorage.getItem(KEY)||"[]")}catch(e){hands=[]}
 function save(){
  try{if(hands.length>CAP)hands=hands.slice(-CAP);localStorage.setItem(KEY,JSON.stringify(hands))}
  catch(e){try{hands=hands.slice(-Math.floor(hands.length/2));localStorage.setItem(KEY,JSON.stringify(hands))}catch(_){}}
 }
-const equity=()=>{try{return(PL.rangeEquity||estimateEquity)(0,350)}catch(e){return null}};
+const equity=n=>{try{return(PL.rangeEquity||estimateEquity)(0,n||300)}catch(e){return null}};
+
+/* ---------- Odds: pot odds, equity, outs ---------- */
+let oc={k:"",v:null};
+function oddsInfo(){
+ const p=G.players&&G.players[0];if(!p||p.hole.length<2)return null;
+ const toCall=callAmount(0),pot=G.pot,key=[G.hand,G.street,G.board.length,pot,toCall,G.lastAction&&G.lastAction.i].join("|");
+ if(oc.k===key)return oc.v;
+ const v={eq:equity(250),toCall,pot,odds:toCall/(pot+toCall||1),outs:null,hit:null};
+ if(G.board.length>=3&&G.board.length<5){
+  const known=new Set([...p.hole,...G.board].map(ct)),cur=evaluate([...p.hole,...G.board])[0];
+  const rest=makeDeck().filter(c=>!known.has(ct(c))),u=rest.length;
+  // an out = a card that upgrades your hand type (not one that only pairs the board)
+  v.outs=rest.filter(c=>{const e=evaluate([...p.hole,...G.board,c])[0];return e>cur&&e>evaluate([...G.board,c])[0]}).length;
+  v.hit=G.board.length===3?1-((u-v.outs)*(u-v.outs-1))/(u*(u-1)):v.outs/u;
+ }
+ oc={k:key,v};return v;
+}
+function updateOdds(){
+ const el=$i("plOdds");if(!el||!G.players||!G.players.length)return;
+ if(G.handOver){el.innerHTML="";const di=$i("decisionInfo");if(di)di.textContent="Hand over. Tap New Hand to continue.";return}
+ if(!G.actionable||G.turn!==0||!G.players[0].hole.length){el.innerHTML="";return}
+ const o=oddsInfo();if(!o||o.eq==null){el.innerHTML="";return}
+ const ev=o.toCall?o.eq*(o.pot+o.toCall)-o.toCall:0,gap=o.eq-o.odds;
+ const verdict=!o.toCall?`<em class="ok">Free to see the next card</em>`:gap>.05?`<em class="ok">Profitable call (+${money(ev)} on average)</em>`:gap>-.03?`<em class="warn">Close call (${ev>=0?"+":"-"}${money(Math.abs(ev))} on average)</em>`:`<em class="bad">Losing call (-${money(-ev)} on average)</em>`;
+ el.innerHTML=`<div class="plo-row"><b>Pot odds</b><span>${o.toCall?`${(o.odds*100).toFixed(1)}% · ${(o.pot/o.toCall).toFixed(1)} : 1`:"no bet to call"}</span></div>`
+  +(o.toCall?`<div class="plo-row"><b>Equity needed</b><span>${Math.round(o.odds*100)}% to break even</span></div>`:"")
+  +`<div class="plo-row"><b>Your equity</b><span>${Math.round(o.eq*100)}% vs their likely hands</span></div><div class="plo-bar"><i style="width:${Math.round(o.eq*100)}%"></i>${o.toCall?`<u style="left:${Math.round(o.odds*100)}%"></u>`:""}</div>`
+  +(o.outs!=null?`<div class="plo-row"><b>Outs</b><span>${o.outs} cards · ${Math.round(o.hit*100)}% to improve${G.board.length===3?" by the river":" on the river"}</span></div>`:"")
+  +`<div class="plo-v">${verdict}</div>`;
+}
 
 /* ---------- Recording ---------- */
 function begin(){
  const h=G.players[0];if(!h||h.hole.length<2||G.handOver)return;
  rec={id:Date.now()+"-"+G.hand,ts:Date.now(),n:activeIndices().length,bb:G.bb,pos:positionLabel(0),hole:h.hole.map(ct),
-  start:h.stack+G.contrib[0],board:[],acts:[],dec:[],names:G.players.map(p=>p.name),pers:G.players.map(p=>p.personality?.name||"")};
+  start:h.stack+G.contrib[0],board:[],acts:[],dec:[],names:G.players.map(p=>p.name),pers:G.players.map(p=>p.personality?.name||""),
+  hc:G.players.map(p=>p.hole.map(ct)),btn:G.button,ct0:G.contrib.slice()};
 }
 function finalize(){
- const h=G.players[0];
- Object.assign(rec,{net:h.stack-rec.start,board:G.board.map(ct),showdown:live().length>1,hf:h.folded,won:G.winners.includes(0),mode:$("mode").value,
+ const h=G.players[0],sd=live().length>1;
+ Object.assign(rec,{net:h.stack-rec.start,board:G.board.map(ct),showdown:sd,hf:h.folded,won:G.winners.includes(0),mode:$("mode").value,potEnd:G.pot,
+  win:G.winners.slice(),hn:G.players.map(p=>sd&&!p.folded&&!p.eliminated?handName(evaluate([...p.hole,...G.board])):null),
   shown:G.players.map((p,i)=>i&&!p.folded&&!p.eliminated&&p.reveal?{n:p.name,per:p.personality?.name||"",c:p.hole.map(ct)}:null).filter(Boolean)});
- hands.push(rec);rec=null;save();refresh();
+ hands.push(rec);rec=null;save();if(open())draw();
 }
 const _newHand=newHand;
-newHand=function(isNew){
+newHand=function(){
  const before=G.hand,out=_newHand.apply(this,arguments);
  if(G.hand!==before){rec=null;begin()}
  return out;
@@ -35,13 +69,13 @@ const _take=takeAction;
 takeAction=function(i,type,target){
  if(!rec||!G.actionable||G.turn!==i||G.handOver)return _take.apply(this,arguments);
  const p=G.players[i],pre={s:G.street,pot:G.pot,tc:callAmount(i),hi:G.highest,c0:G.contrib[i],bd:G.board.map(ct)};
- if(i===0){pre.eq=equity();pre.k=live().length-1;pre.r=rec.acts.filter(a=>a.s==="Preflop"&&a.t==="raise").length}
+ if(i===0){const o=oddsInfo();pre.eq=o?o.eq:null;pre.o=o?o.outs:null;pre.hit=o?o.hit:null;pre.k=live().length-1;pre.r=rec.acts.filter(a=>a.s==="Preflop"&&a.t==="raise").length}
  const len=G.actionLog.length,out=_take.apply(this,arguments);
  if(G.actionLog.length>len){
   const la=G.lastAction,paid=G.contrib[i]-pre.c0;
   const t=p.folded?"fold":la.highest>pre.hi?"raise":paid>0?"call":"check",a=t==="raise"?la.highest:paid;
   rec.acts.push({s:pre.s,i,t,a,pot:pre.pot,tc:pre.tc});
-  if(i===0)rec.dec.push({s:pre.s,pos:rec.pos,bd:pre.bd,pot:pre.pot,tc:pre.tc,eq:pre.eq,k:pre.k,r:pre.r,t,a,ix:rec.acts.length-1});
+  if(i===0)rec.dec.push({s:pre.s,pos:rec.pos,bd:pre.bd,pot:pre.pot,tc:pre.tc,eq:pre.eq,o:pre.o,hit:pre.hit,k:pre.k,r:pre.r,t,a,ix:rec.acts.length-1});
  }
  if(G.handOver&&rec)finalize();
  return out;
@@ -78,8 +112,8 @@ function stats(list){
  }
  const P=(n,d)=>d?n/d*100:null;
  S.rows=[
-  {k:"vpip",label:"VPIP",v:P(S.vpip,S.hands),n:S.hands,min:25,unit:"%"},
-  {k:"pfr",label:"PFR",v:P(S.pfr,S.hands),n:S.hands,min:25,unit:"%"},
+  {k:"vpip",label:"VPIP (hands you play)",v:P(S.vpip,S.hands),n:S.hands,min:25,unit:"%"},
+  {k:"pfr",label:"PFR (preflop raises)",v:P(S.pfr,S.hands),n:S.hands,min:25,unit:"%"},
   {k:"b3",label:"3-bet",v:P(S.b3,S.b3o),n:S.b3o,min:10,unit:"%"},
   {k:"af",label:"Aggression (postflop)",v:S.calls?S.bets/S.calls:S.bets?S.bets:null,n:S.bets+S.calls,min:15,unit:""},
   {k:"cb",label:"C-bet",v:P(S.cb,S.cbo),n:S.cbo,min:10,unit:"%"},
@@ -96,12 +130,6 @@ function stats(list){
  S.bb100=S.hands?S.net/S.hands*100:0;
  return S;
 }
-PL.heroProfile=()=>{
- const S=stats(hands.slice(-150));
- return S.fbo>=12?{n:S.fbo,foldToBet:S.fb/S.fbo,af:S.calls?S.bets/S.calls:3}:null;
-};
-
-/* ---------- Leak rules (from your stats) ---------- */
 function statLeaks(S){
  const m=S.map,ok=k=>m[k].t!=="low",v=k=>m[k].v,out=[];
  const add=(title,detail,tip)=>out.push({title,detail,tip});
@@ -138,7 +166,7 @@ function judge(h,d){
  const out=[],bb=h.bb,OPEN=PL.OPEN||{},chen=PL.chen;
  if(d.s==="Preflop"){
   if(!chen)return out;
-  const hole=h.hole.map(card),ch=chen(hole),thr=OPEN[d.pos]??6;
+  const ch=chen(h.hole.map(card)),thr=OPEN[d.pos]??6;
   if(d.r===0){
    if((d.t==="raise"||d.t==="call")&&d.pos!=="big blind"&&ch<thr-1.5&&!(d.t==="call"&&d.pos==="small blind"))out.push(F("loose",d));
    else if(d.t==="call"&&d.pos!=="small blind")out.push(F("limp",d));
@@ -159,91 +187,146 @@ function judge(h,d){
  }
  return out;
 }
-function decisionLeaks(list){
+function decisionLeaks(L){
  const m={};
- for(const h of list)for(const d of h.dec)for(const f of judge(h,d)){
+ for(const h of L)for(const d of h.dec)for(const f of judge(h,d)){
   const e=m[f.id]||(m[f.id]={id:f.id,title:f.title,tip:f.tip,n:0,ev:0});e.n++;e.ev+=f.ev;
  }
  return Object.values(m).sort((a,b)=>(b.ev+b.n*.3)-(a.ev+a.n*.3));
 }
 
-/* ---------- UI ---------- */
-const CSS=`#plTracker .pl-tabs{display:flex;gap:6px;margin:8px 0}
-#plTracker .pl-tabs button{flex:1;padding:6px 4px;border:1px solid rgba(127,127,127,.35);background:transparent;color:inherit;border-radius:8px;cursor:pointer}
-#plTracker .pl-tabs button.on{background:rgba(127,127,127,.25);font-weight:700}
-#plTracker select{width:100%}
-#plTracker .pl-row{display:grid;grid-template-columns:1fr auto auto;gap:10px;padding:5px 0;border-bottom:1px solid rgba(127,127,127,.18);font-size:13px}
-#plTracker .pl-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
-#plTracker .ok{background:#3fb950}#plTracker .warn{background:#d29922}#plTracker .bad{background:#f85149}#plTracker .low{background:#8b949e}
-#plTracker .pl-card{border:1px solid rgba(127,127,127,.3);border-radius:10px;padding:8px 10px;margin:8px 0;font-size:13px;line-height:1.4}
-#plTracker .pl-muted{opacity:.7;font-size:12px}
-#plTracker .pl-foot{display:flex;gap:8px;margin-top:10px}
-#plTracker details{border:1px solid rgba(127,127,127,.3);border-radius:10px;padding:6px 10px;margin:6px 0;font-size:13px}
-#plTracker summary{cursor:pointer;display:flex;justify-content:space-between;gap:8px}
-#plTracker .pl-dec{padding:6px 0;border-top:1px solid rgba(127,127,127,.18)}
-#plTracker .pos{color:#3fb950}#plTracker .neg{color:#f85149}`;
+/* ---------- History screen ---------- */
+const CSS=`.pl-odds{display:grid;gap:5px;padding:10px 12px;margin:8px 0;border:1px solid rgba(255,255,255,.14);border-radius:12px;background:rgba(0,0,0,.22);font-size:13px}
+.pl-odds:empty{display:none}.plo-row{display:flex;justify-content:space-between;gap:10px}.plo-row span{opacity:.85;text-align:right}
+.plo-bar{position:relative;height:8px;border-radius:6px;background:rgba(255,255,255,.12)}.plo-bar i{position:absolute;left:0;top:0;bottom:0;border-radius:6px;background:#3fb950}
+.plo-bar u{position:absolute;top:-3px;bottom:-3px;width:2px;background:#f0c040}
+.plo-v em{font-style:normal;font-weight:700}.plo-v .ok,.pls .ok{color:#3fb950}.plo-v .warn,.pls .warn{color:#d29922}.plo-v .bad,.pls .bad{color:#f85149}
+.pls{position:fixed;inset:0;z-index:1000;background:#0b1812;color:#e8f1ec;display:flex;flex-direction:column;font:14px system-ui,sans-serif}
+.pls[hidden]{display:none}.pls-bar{display:flex;gap:8px;align-items:center;padding:10px 14px;flex-wrap:wrap}.pls-bar b{flex:1;font-size:17px}
+.pls button,.pls select{background:rgba(255,255,255,.08);color:inherit;border:1px solid rgba(255,255,255,.2);border-radius:10px;padding:7px 12px;font:inherit;cursor:pointer}
+.pls button.on{background:rgba(255,255,255,.22);font-weight:700}
+.pls-body{flex:1;min-height:0;display:grid;grid-template-columns:minmax(250px,330px) 1fr;border-top:1px solid rgba(255,255,255,.12)}
+.pls-list{overflow:auto;border-right:1px solid rgba(255,255,255,.12);padding:8px}.pls-main{overflow:auto;padding:14px 16px}
+.pls-body.wide{grid-template-columns:1fr}.pls-body.wide .pls-list{display:none}
+@media(max-width:820px){.pls-body{grid-template-columns:1fr}.pls-body.det .pls-list{display:none}.pls-body:not(.det):not(.wide) .pls-main{display:none}}
+.hl{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 10px;border:1px solid rgba(255,255,255,.12);border-radius:10px;margin-bottom:6px;cursor:pointer}
+.hl.on{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.4)}.hl .m{text-align:right;font-size:12px;display:grid;gap:2px}
+.pc{display:inline-block;min-width:26px;padding:3px 5px;margin-right:3px;border-radius:5px;background:#f4f4f0;color:#1b1b1b;font-weight:800;text-align:center}
+.pc.r{color:#c0272d}.pc.b{background:#2a5b6e;color:#2a5b6e}
+.pls .pos{color:#3fb950}.pls .neg{color:#f85149}.pls .mut{opacity:.7;font-size:12px}
+.mobback{display:none}@media(max-width:820px){.mobback{display:inline-block}}
+.pcard{border:1px solid rgba(255,255,255,.16);border-radius:12px;padding:10px 12px;margin:10px 0;line-height:1.45}
+.pls-board{display:flex;gap:6px;align-items:center;margin:8px 0;min-height:36px;font-size:18px}.pls-board .pc{font-size:18px;padding:5px 8px}
+.seats{display:grid;grid-template-columns:repeat(auto-fill,minmax(135px,1fr));gap:8px;margin:8px 0}
+.seat2{border:1px solid rgba(255,255,255,.16);border-radius:10px;padding:7px 9px;font-size:12px}.seat2.fold{opacity:.4}.seat2.win{border-color:#f0c040;background:rgba(240,192,64,.1)}
+.ctl{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.ar{padding:5px 8px;border-radius:8px;cursor:pointer;font-size:13px}.ar:hover{background:rgba(255,255,255,.06)}.ar.cur{background:rgba(255,255,255,.16)}.ar.me{font-weight:700}.ar .st{display:inline-block;width:18px;opacity:.6}
+.prow{display:grid;grid-template-columns:1fr auto auto;gap:10px;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.1)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}.dot.ok{background:#3fb950}.dot.warn{background:#d29922}.dot.bad{background:#f85149}.dot.low{background:#8b949e}`;
 const list=()=>scope==="session"?hands.filter(h=>h.ts>=SESSION):scope==="100"?hands.slice(-100):hands;
-const bbf=n=>(n>=0?"+":"")+n.toFixed(1);
-const cls=n=>n>=0?"pos":"neg";
-function chart(L){
- if(L.length<2)return "";
- let c=0;const pts=[0,...L.map(h=>c+=h.net/h.bb)],mn=Math.min(...pts,0),mx=Math.max(...pts,0),W=300,H=80,sp=mx-mn||1;
- const xy=pts.map((y,i)=>`${(i/(pts.length-1)*W).toFixed(1)},${(H-(y-mn)/sp*(H-8)-4).toFixed(1)}`).join(" "),z=(H-(0-mn)/sp*(H-8)-4).toFixed(1);
- return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:80px"><line x1="0" x2="${W}" y1="${z}" y2="${z}" stroke="currentColor" stroke-opacity=".3" stroke-dasharray="4 3"/><polyline points="${xy}" fill="none" stroke="#3fb950" stroke-width="2"/></svg><div class="pl-muted">Cumulative result in big blinds</div>`;
+const bbf=n=>(n>=0?"+":"")+n.toFixed(1),cls=n=>n>=0?"pos":"neg";
+const pc=s=>`<span class="pc${"♥♦".includes(s[1])?" r":""}">${s}</span>`,cards=a=>a.map(pc).join("");
+const nflags=h=>h.dec.reduce((s,d)=>s+judge(h,d).length,0);
+function actText(a){
+ if(a.t==="fold")return"folds";if(a.t==="check")return"checks";if(a.t==="call")return`calls ${money(a.a)}`;
+ return(a.tc===0&&a.s!=="Preflop"?"bets ":"raises to ")+money(a.a);
+}
+function stateAt(h,s){
+ const folded=new Set(),last={};
+ for(let k=0;k<s;k++){const a=h.acts[k];last[a.i]=a;if(a.t==="fold")folded.add(a.i)}
+ const nx=h.acts[s],street=nx?nx.s:"End";
+ return{folded,last,street,board:h.board.slice(0,{Preflop:0,Flop:3,Turn:4,River:5,End:h.board.length}[street]),pot:nx?nx.pot:(h.potEnd??nx?.pot??0)};
+}
+function decCard(h,d){
+ const odds=d.tc/(d.pot+d.tc||1),fl=judge(h,d),bb=h.bb,nm={fold:"Fold",check:"Check",call:"Call",raise:d.tc||d.s==="Preflop"?"Raise":"Bet"}[d.t];
+ let body=`Pot ${(d.pot/bb).toFixed(1)} bb · ${d.tc?`to call ${(d.tc/bb).toFixed(1)} bb`:"no bet to call"}`;
+ if(d.tc)body+=`<br><b>Pot odds ${(odds*100).toFixed(1)}%</b> (${(d.pot/d.tc).toFixed(1)} : 1), so you needed ${Math.round(odds*100)}% equity.`;
+ if(d.eq!=null&&d.s!=="Preflop"){
+  body+=`<br><b>Your equity ${Math.round(d.eq*100)}%</b>`;
+  if(d.tc){const ev=(d.eq*(d.pot+d.tc)-d.tc)/bb;body+=` · calling was worth <b class="${ev>=0?"pos":"neg"}">${bbf(ev)} bb</b> on average`}
+  if(d.o!=null)body+=`<br>Outs: ${d.o} cards · ${Math.round(d.hit*100)}% to improve${d.bd.length===3?" by the river":" on the river"}`;
+ }
+ if(d.s==="Preflop"&&PL.chen){const ch=PL.chen(h.hole.map(card));body+=`<br>Hand score ${ch} (typical opening cut-off from ${d.pos}: ${PL.OPEN?.[d.pos]??6})`}
+ body+=`<br>You chose: <b>${nm}${d.t==="raise"||d.t==="call"?" "+money(d.a):""}</b>`;
+ body+=fl.length?fl.map(f=>`<br><b class="neg">⚠ ${f.title}</b>${f.ev?` (about ${f.ev.toFixed(1)} bb)`:""}<br><span class="mut">${f.tip}</span>`).join(""):`<br><span class="mut">No clear mistake.</span>`;
+ return`<div class="pcard"><b>Your decision · ${d.s}</b><br>${body}</div>`;
+}
+function replay(h){
+ const A=h.acts,S=stateAt(h,step),c=h.ct0||[],mx=Math.max(0,...c),bbS=c.findIndex(x=>x>0&&x===mx),sbS=c.findIndex((x,i)=>x>0&&i!==bbS),end=step>=A.length;
+ const seats=h.names.map((n,i)=>{
+  const hc=i===0?h.hole:(h.hc&&h.hc[i])||[];if(!hc.length)return"";
+  const role=[i===h.btn?"D":"",i===sbS?"SB":"",i===bbS?"BB":""].filter(Boolean).join(" ");
+  const shown=i===0||showAll||(end&&h.shown.some(s=>s.n===n));
+  const la=S.last[i],won=end&&(h.win||[]).includes(i);
+  return`<div class="seat2${S.folded.has(i)?" fold":""}${won?" win":""}"><b>${esc(n)}</b> ${role?`<span class="mut">${role}</span>`:""}<br><span class="mut">${esc(h.pers[i]||"")}</span><div>${shown?cards(hc):cards(hc.map(()=>"??")).replace(/class="pc"/g,'class="pc b"')}</div><div class="mut">${la?actText(la):S.folded.has(i)?"folded":""}${won?" · 🏆":""}${end&&h.hn&&h.hn[i]?` · ${h.hn[i]}`:""}</div></div>`;
+ }).join("");
+ const d=h.dec.find(x=>x.ix===step)||h.dec.find(x=>x.ix===step-1);
+ const rows=A.map((a,k)=>`<div class="ar${k===step-1?" cur":""}${a.i===0?" me":""}" data-step="${k+1}"><span class="st">${a.s[0]}</span>${esc(h.names[a.i])} ${actText(a)}${a.i===0&&judge(h,h.dec.find(x=>x.ix===k)||{s:"",ix:-1}).length?" ⚠":""}</div>`).join("");
+ const res=end?`<div class="pcard"><b>Result</b><br>${(h.win||[]).map(i=>esc(h.names[i])).join(" & ")||"–"} won ${money(h.potEnd||0)}. You ${h.net>=0?"won":"lost"} <b class="${cls(h.net)}">${bbf(h.net/h.bb)} bb</b>.</div>`:"";
+ return`<button data-act="list" class="mobback">← Hands</button><h3 style="margin:8px 0">${cards(h.hole)} <span class="mut">${h.pos} · ${h.n} players · ${new Date(h.ts).toLocaleString()}</span></h3>
+ <div class="pls-board">${S.board.length?cards(S.board):`<span class="mut">No board yet</span>`}<span class="mut" style="margin-left:auto">${S.street==="End"?"Showdown / end":S.street} · pot ${money(S.pot)}</span></div>
+ <div class="ctl"><button data-act="first">⏮</button><button data-act="prev">◀ Back</button><button data-act="next">Next ▶</button><button data-act="last">⏭</button><button data-act="cards" class="${showAll?"on":""}">Show all cards</button></div>
+ <div class="seats">${seats}</div>${d?decCard(h,d):""}${res}<div class="mut" style="margin-top:8px">Actions (tap to jump)</div>${rows}`;
 }
 function statsView(L,S){
- const rows=S.rows.map(r=>`<div class="pl-row"><span><span class="pl-dot ${r.t}"></span>${r.label}</span><b>${r.v==null?"–":r.k==="af"?r.v.toFixed(1):r.v.toFixed(0)+"%"}</b><span class="pl-muted">${r.bench} · n=${r.n}</span></div>`).join("");
- return `<div class="pl-card"><b>${S.hands} hands</b> · <span class="${cls(S.net)}">${bbf(S.net)} bb</span> · ${bbf(S.bb100)} bb/100</div>${chart(L)}${rows}<div class="pl-muted" style="margin-top:6px">Targets are typical 6-max winning ranges. Grey dots mean the sample is too small to judge.</div>`;
+ const rows=S.rows.map(r=>`<div class="prow"><span><span class="dot ${r.t}"></span>${r.label}</span><b>${r.v==null?"–":r.k==="af"?r.v.toFixed(1):r.v.toFixed(0)+"%"}</b><span class="mut">target ${r.bench} · n=${r.n}</span></div>`).join("");
+ let c=0;const pts=[0,...L.map(h=>c+=h.net/h.bb)],mn=Math.min(...pts,0),mx=Math.max(...pts,0),W=300,H=80,sp=mx-mn||1;
+ const xy=pts.map((y,i)=>`${(i/Math.max(1,pts.length-1)*W).toFixed(1)},${(H-(y-mn)/sp*(H-8)-4).toFixed(1)}`).join(" ");
+ return`<div class="pcard"><b>${S.hands} hands</b> · <span class="${cls(S.net)}">${bbf(S.net)} bb</span> · ${bbf(S.bb100)} bb/100</div>${L.length>1?`<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:520px;height:90px"><polyline points="${xy}" fill="none" stroke="#3fb950" stroke-width="2"/></svg>`:""}${rows}<div class="mut" style="margin-top:8px">Targets are typical 6-max winning ranges. Grey dots mean the sample is too small to judge.</div>`;
 }
 function leaksView(L,S){
  const a=statLeaks(S),b=decisionLeaks(L);
- let out=L.length<20?`<div class="pl-muted">Leaks get more reliable after about 30 hands.</div>`:"";
- out+=`<b>From your stats</b>`+(a.length?a.map(x=>`<div class="pl-card"><b>${x.title}</b><br>${x.detail}<br><span class="pl-muted">Fix: ${x.tip}</span></div>`).join(""):`<div class="pl-card pl-muted">No stat leaks flagged yet.</div>`);
- out+=`<b>From your decisions</b>`+(b.length?b.map(x=>`<div class="pl-card"><b>${x.title}</b> · ${x.n}×${x.ev>0?` · about ${x.ev.toFixed(1)} bb lost`:""}<br><span class="pl-muted">Fix: ${x.tip}</span></div>`).join(""):`<div class="pl-card pl-muted">No clear mistakes flagged. Equity-based EV figures ignore implied odds, so treat them as estimates.</div>`);
- return out;
+ return(L.length<20?`<div class="mut">Leaks get more reliable after about 30 hands.</div>`:"")
+  +`<b>From your stats</b>`+(a.length?a.map(x=>`<div class="pcard"><b>${x.title}</b><br>${x.detail}<br><span class="mut">Fix: ${x.tip}</span></div>`).join(""):`<div class="pcard mut">No stat leaks flagged yet.</div>`)
+  +`<b>From your decisions</b>`+(b.length?b.map(x=>`<div class="pcard"><b>${x.title}</b> · ${x.n}×${x.ev>0?` · about ${x.ev.toFixed(1)} bb lost`:""}<br><span class="mut">Fix: ${x.tip}</span></div>`).join(""):`<div class="pcard mut">No clear mistakes flagged. EV figures ignore implied odds, so treat them as estimates.</div>`);
 }
-function decRow(h,d){
- const fl=judge(h,d),odds=d.tc/(d.pot+d.tc||1),verb={fold:"Fold",check:"Check",call:"Call",raise:d.tc||d.r?"Raise":"Bet"}[d.t];
- const info=d.s==="Preflop"?`${d.pos}${d.r?` · facing ${d.r>1?d.r+" raises":"a raise"}`:""}`:`board ${d.bd.join(" ")} · pot ${Math.round(d.pot/h.bb*10)/10} bb`;
- const eq=d.eq!=null&&d.s!=="Preflop"?`<br><span class="pl-muted">Equity ${Math.round(d.eq*100)}%${d.tc?` vs ${Math.round(odds*100)}% needed`:""}</span>`:"";
- const fx=fl.length?fl.map(f=>`<br><b class="neg">⚠ ${f.title}</b>${f.ev?` (~${f.ev.toFixed(1)} bb)`:""}<br><span class="pl-muted">${f.tip}</span>`).join(""):`<br><span class="pl-muted">No clear mistake.</span>`;
- return `<div class="pl-dec"><b>${d.s}</b> · ${info}<br>You: <b>${verb}</b>${eq}${fx}</div>`;
+const open=()=>{const s=$i("plScreen");return s&&!s.hidden};
+function draw(){
+ const wrap=$i("plWrap");if(!wrap)return;
+ const L=list(),S=stats(L),h=hands.find(x=>x.id===sel);
+ document.querySelectorAll("#plScreen [data-tab]").forEach(b=>b.classList.toggle("on",b.dataset.tab===tab));
+ wrap.className="pls-body"+(tab!=="hands"?" wide":h?" det":"");
+ $i("plList").innerHTML=tab==="hands"?(L.length?L.slice().reverse().slice(0,200).map(x=>`<div class="hl${x.id===sel?" on":""}" data-h="${x.id}"><div>${cards(x.hole)}</div><div class="m"><b class="${cls(x.net)}">${bbf(x.net/x.bb)} bb</b><span class="mut">${x.pos}${nflags(x)?` · ⚠ ${nflags(x)}`:""}</span></div></div>`).join(""):`<div class="mut" style="padding:10px">No hands yet. Play a hand and it will show up here.</div>`):"";
+ $i("plMain").innerHTML=tab==="hands"?(h?replay(h):`<div class="mut">Pick a hand on the left to replay it step by step.</div>`):tab==="stats"?statsView(L,S):leaksView(L,S);
 }
-function handsView(L){
- if(!L.length)return `<div class="pl-muted">No hands recorded yet.</div>`;
- return L.slice(-30).reverse().map(h=>{
-  const nf=h.dec.reduce((s,d)=>s+judge(h,d).length,0),sh=h.shown.length?`<div class="pl-muted">Showdown: ${h.shown.map(s=>`${esc(s.n)} ${s.c.join(" ")}`).join(" · ")}</div>`:"";
-  return `<details data-id="${h.id}"${h.id===openId?" open":""}><summary><span>${h.hole.join(" ")} · ${h.pos}</span><span><span class="${cls(h.net)}">${bbf(h.net/h.bb)} bb</span>${nf?` · ⚠ ${nf}`:""}</span></summary><div class="pl-muted">Board: ${h.board.join(" ")||"none"} · ${h.n} players</div>${sh}${h.dec.map(d=>decRow(h,d)).join("")||`<div class="pl-muted">No decisions recorded.</div>`}</details>`;
- }).join("");
-}
-function refresh(){
- const body=document.getElementById("plBody");if(!body)return;
- const L=list(),S=stats(L);
- document.querySelectorAll("#plTracker [data-tab]").forEach(b=>b.classList.toggle("on",b.dataset.tab===tab));
- body.innerHTML=tab==="stats"?statsView(L,S):tab==="leaks"?leaksView(L,S):handsView(L);
+function openScreen(id){
+ if(id)sel=id;else if(!sel&&hands.length)sel=hands[hands.length-1].id;
+ const h=hands.find(x=>x.id===sel);step=h?Math.min(step,h.acts.length):0;
+ $i("plScreen").hidden=false;draw();
 }
 function mount(){
- const side=document.querySelector(".sidebar");if(!side)return;
  const st=document.createElement("style");st.textContent=CSS;document.head.appendChild(st);
- const sec=document.createElement("section");sec.className="panel";sec.id="plTracker";
- sec.innerHTML=`<h2>Tracker</h2><label>Sample<select id="plScope"><option value="session">This session</option><option value="100">Last 100 hands</option><option value="all">All saved hands</option></select></label><div class="pl-tabs"><button data-tab="stats">Stats</button><button data-tab="leaks">Leaks</button><button data-tab="hands">Hands</button></div><div id="plBody"></div><div class="pl-foot"><button id="plExport">Export JSON</button><button id="plClear">Clear data</button></div>`;
- side.appendChild(sec);
- sec.addEventListener("click",e=>{const b=e.target.closest("[data-tab]");if(b){tab=b.dataset.tab;refresh()}});
- sec.addEventListener("toggle",e=>{if(e.target.open)openId=e.target.dataset.id},true);
- document.getElementById("plScope").onchange=e=>{scope=e.target.value;refresh()};
- document.getElementById("plExport").onclick=()=>{
-  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(hands,null,1)],{type:"application/json"}));a.download="pocketlab-hands.json";a.click();
+ const di=$i("decisionInfo");if(di){const o=document.createElement("div");o.id="plOdds";o.className="pl-odds";di.insertAdjacentElement("afterend",o)}
+ const scr=document.createElement("div");scr.id="plScreen";scr.className="pls";scr.hidden=true;
+ scr.innerHTML=`<div class="pls-bar"><button id="plBack">← Table</button><b>Hand history</b><select id="plScope"><option value="all">All saved hands</option><option value="100">Last 100</option><option value="session">This session</option></select><button id="plExport">Export</button><button id="plClear">Clear</button></div><div class="pls-bar" style="padding-top:0"><button data-tab="hands">Hands</button><button data-tab="stats">Stats</button><button data-tab="leaks">Leaks</button></div><div class="pls-body" id="plWrap"><div class="pls-list" id="plList"></div><div class="pls-main" id="plMain"></div></div>`;
+ document.body.appendChild(scr);
+ scr.addEventListener("click",e=>{
+  const t=e.target.closest("[data-tab]"),hl=e.target.closest("[data-h]"),ar=e.target.closest("[data-step]"),b=e.target.closest("[data-act]"),h=hands.find(x=>x.id===sel);
+  if(t){tab=t.dataset.tab;draw()}
+  else if(hl){sel=hl.dataset.h;step=0;draw()}
+  else if(ar){step=+ar.dataset.step;draw()}
+  else if(b&&h){
+   const a=b.dataset.act;
+   if(a==="first")step=0;else if(a==="prev")step=Math.max(0,step-1);else if(a==="next")step=Math.min(h.acts.length,step+1);
+   else if(a==="last")step=h.acts.length;else if(a==="cards")showAll=!showAll;else if(a==="list")sel=null;
+   draw();
+  }
+ });
+ $i("plBack").onclick=()=>{scr.hidden=true};
+ $i("plScope").onchange=e=>{scope=e.target.value;draw()};
+ $i("plExport").onclick=()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(hands,null,1)],{type:"application/json"}));a.download="pocketlab-hands.json";a.click()};
+ $i("plClear").onclick=()=>{if(confirm("Delete all saved hands?")){hands=[];sel=null;save();draw()}};
+ const bar=document.querySelector(".top-actions");
+ if(bar){const b=document.createElement("button");b.id="plHistory";b.textContent="History";b.onclick=()=>{tab="hands";openScreen()};bar.appendChild(b)}
+ $i("reviewHand").onclick=()=>{
+  if(!G.handOver){$("status").textContent="Finish the hand first, then review it.";return}
+  tab="hands";const last=hands[hands.length-1];sel=last?last.id:null;step=0;openScreen();
  };
- document.getElementById("plClear").onclick=()=>{if(confirm("Delete all saved hands?")){hands=[];save();refresh()}};
- // "Review Hand" now opens a real decision-by-decision review of the last hand.
- document.getElementById("reviewHand").onclick=()=>{
-  if(!G.handOver){document.getElementById("plBody").innerHTML=`<div class="pl-card">Finish the hand first, then review it here.</div>`;return}
-  const last=hands[hands.length-1];if(!last)return;
-  openId=last.id;tab="hands";scope="all";document.getElementById("plScope").value="all";refresh();sec.scrollIntoView({behavior:"smooth"});
- };
- refresh();
 }
-Object.assign(PL,{stats,judge,statLeaks,decisionLeaks,hands:()=>hands});
+const _render=render;render=function(){_render.apply(this,arguments);updateOdds()};
+const _sd=showDecision;showDecision=function(){_sd.apply(this,arguments);updateOdds()};
+Object.assign(PL,{stats,judge,statLeaks,decisionLeaks,oddsInfo,openHistory:openScreen,hands:()=>hands});
 mount();
-if(G.hand===1&&!G.handOver&&!G.actionLog.length)begin(); // hand already dealt before this script loaded
+if(G.hand===1&&!G.handOver&&!G.actionLog.length)begin();
+updateOdds();
 })();
