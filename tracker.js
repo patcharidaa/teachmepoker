@@ -237,18 +237,45 @@ function stateAt(h,s){
  const nx=h.acts[s],street=nx?nx.s:"End";
  return{folded,last,street,board:h.board.slice(0,{Preflop:0,Flop:3,Turn:4,River:5,End:h.board.length}[street]),pot:nx?nx.pot:(h.potEnd??nx?.pot??0)};
 }
+
 function decCard(h,d){
- const odds=d.tc/(d.pot+d.tc||1),fl=judge(h,d),bb=h.bb,nm={fold:"Fold",check:"Check",call:"Call",raise:d.tc||d.s==="Preflop"?"Raise":"Bet"}[d.t];
+ const odds=d.tc/(d.pot+d.tc||1),fl=judge(h,d),bb=h.bb,
+ nm={fold:"Fold",check:"Check",call:"Call",
+ raise:d.tc||d.s==="Preflop"?"Raise":"Bet"}[d.t];
+
  let body=`Pot ${(d.pot/bb).toFixed(1)} bb · ${d.tc?`to call ${(d.tc/bb).toFixed(1)} bb`:"no bet to call"}`;
- if(d.tc)body+=`<br><b>Pot odds ${(odds*100).toFixed(1)}%</b> (${(d.pot/d.tc).toFixed(1)} : 1), so you needed ${Math.round(odds*100)}% equity.`;
+
+ if(d.tc){
+  body+=`<br><b>Pot odds ${(odds*100).toFixed(1)}%</b> (${(d.pot/d.tc).toFixed(1)} : 1), so you needed ${Math.round(odds*100)}% equity.`;
+ }
+
  if(d.eq!=null&&d.s!=="Preflop"){
   body+=`<br><b>Your equity ${Math.round(d.eq*100)}%</b>`;
-  if(d.tc){const ev=(d.eq*(d.pot+d.tc)-d.tc)/bb;body+=` · calling was worth <b class="${ev>=0?"pos":"neg"}">${bbf(ev)} bb</b> on average`}
-  if(d.o!=null)body+=`<br>Outs: ${d.o} cards · ${Math.round(d.hit*100)}% to improve${d.bd.length===3?" by the river":" on the river"}`;
+
+  if(d.tc){
+   const ev=(d.eq*(d.pot+d.tc)-d.tc)/bb;
+   body+=` · calling was worth <b class="${ev>=0?"pos":"neg"}">${bbf(ev)} bb</b> on average`;
+  }
+
+  if(d.o!=null){
+   body+=`<br>Outs: ${d.o} cards · ${Math.round(d.hit*100)}% to improve${d.bd.length===3?" by the river":" on the river"}`;
+  }
  }
- if(d.s==="Preflop"&&PL.chen){const ch=PL.chen(h.hole.map(card));body+=`<br>Hand score ${ch} (typical opening cut-off from ${d.pos}: ${PL.OPEN?.[d.pos]??6})`}
+
+ if(d.s==="Preflop"&&PL.chen){
+  const ch=PL.chen(h.hole.map(card));
+  body+=`<br>Hand score ${ch} (typical opening cut-off from ${d.pos}: ${PL.OPEN?.[d.pos]??6})`;
+ }
+
  body+=`<br>You chose: <b>${nm}${d.t==="raise"||d.t==="call"?" "+money(d.a):""}</b>`;
- body+=fl.length?fl.map(f=>`<br><b class="neg">⚠ ${f.title}</b>${f.ev?` (about ${f.ev.toFixed(1)} bb)`:""}<br><span class="mut">${f.tip}</span>`).join(""):`<br><span class="mut">No clear mistake.</return`<div class="pcard"><b>Your decision · ${d.s}</b><br>${body}</div>` + (PL.GTO ? PL.GTO.reviewAnalysisPanelHTML(h, d) : "");
+
+ body+=fl.length
+  ? fl.map(f=>`<br><b class="neg">⚠ ${f.title}</b>${f.ev?` (about ${f.ev.toFixed(1)} bb)`:""}<br><span class="mut">${f.tip}</span>`).join("")
+  : `<br><span class="mut">No clear mistake.</span>`;
+
+ return `<div class="pcard"><b>Your decision · ${d.s}</b><br>${body}</div>`
+  + (PL.GTO ? PL.GTO.reviewAnalysisPanelHTML(h,d) : "");
+}
 function replay(h){
  const A=h.acts,S=stateAt(h,step),c=h.ct0||[],mx=Math.max(0,...c),bbS=c.findIndex(x=>x>0&&x===mx),sbS=c.findIndex((x,i)=>x>0&&i!==bbS),end=step>=A.length;
  const seats=h.names.map((n,i)=>{
