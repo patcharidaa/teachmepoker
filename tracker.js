@@ -281,8 +281,23 @@ try {
   console.error("GTO review rendering failed:", e);
 }
 
-return `<div class="pcard"><b>Your decision · ${d.s}</b><br>${body}</div>` + gtoHTML;
+let gtoHTML = "";
+
+if (!PL.GTO) {
+  gtoHTML = `<div class="pcard">DEBUG: PL.GTO is not loaded.</div>`;
+} else if (typeof PL.GTO.reviewAnalysisPanelHTML !== "function") {
+  gtoHTML = `<div class="pcard">DEBUG: GTO renderer is missing.</div>`;
+} else {
+  try {
+    gtoHTML = PL.GTO.reviewAnalysisPanelHTML(h,d);
+    if (!gtoHTML) gtoHTML = `<div class="pcard">DEBUG: GTO renderer returned empty HTML.</div>`;
+  } catch(e) {
+    console.error("GTO error:", e);
+    gtoHTML = `<div class="pcard">DEBUG: GTO error — ${String(e.message)}</div>`;
+  }
 }
+
+return `<div class="pcard"><b>Your decision · ${d.s}</b><br>${body}</div>` + gtoHTML;
 function replay(h){
  const A=h.acts,S=stateAt(h,step),c=h.ct0||[],mx=Math.max(0,...c),bbS=c.findIndex(x=>x>0&&x===mx),sbS=c.findIndex((x,i)=>x>0&&i!==bbS),end=step>=A.length;
  const seats=h.names.map((n,i)=>{
