@@ -1,21 +1,10 @@
-/* Pocket Lab — Simplified GTO Engine (v1).
+/* Pocket Lab — Simplified GTO Engine (v2).
    Load AFTER bots.js and BEFORE tracker.js.
    Add one line to index.html: <script src="gto.js"></script>
-   
-   NOT a CFR+ solver. Closed-form equilibrium principles:
-     - Preflop: published 6-max RFI / 3-bet / 4-bet charts (data, not compute)
-     - Postflop: exact MDF, alpha, bluff:value ratio; heuristic c-bet freq & sizing
-     - River: closed-form polar strategy by equity bucket
-   What this gets ~80% of full-GTO EV:
-     ✓ Preflop range selection (95%+ accurate)
-     ✓ Defense vs bets (MDF is exact)
-     ✓ Value/bluff balance (alpha is exact)
-     ✓ Sizing by board texture (heuristic, ~85% match)
-   What it approximates:
-     ~ Exact mixed strategies (uses deterministic rules)
-     ~ Multi-street planning (current street only)
-     ~ Deep-stack adjustments (assumes ~100bb)
-   Cost: O(1) per decision. No solver. No iterations.
+
+   v2 adds the recorded-hand path so GTO is available in Hand History review
+   for ALL modes (Standard, Casual, Tough, Expert included).
+   Live display is unchanged: Learning + Analysis show the card on your turn.
 */
 (function(){
 "use strict";
@@ -30,12 +19,11 @@ function handKey(c1, c2){
   const r1 = rank(c1), r2 = rank(c2);
   const hi = Math.max(r1, r2), lo = Math.min(r1, r2);
   const hK = R[hi-2], lK = R[lo-2];
-  if(hi === lo) return hK + lK;
+  if(hi === lo) return hK + hK;
   return hK + lK + (c1.s === c2.s ? "s" : "o");
 }
 
 /* ============ RANGE EXPANDER ============ */
-// Supports "AA", "AKs", "ATs+", "K5s-", "55+", "A2o+"
 function expandRange(spec){
   const set = new Set();
   for(const raw of spec.split(",")){
@@ -67,7 +55,6 @@ function expandRange(spec){
 }
 
 /* ============ PREFLOP CHARTS ============ */
-// Published ~6-max solver RFI ranges. ±2% per hand class vs true GTO.
 const RFI = {
   UTG: expandRange("55+, ATs+, A5s-A2s, KTs+, QTs+, JTs, ATo+, KJo+"),
   MP:  expandRange("44+, A9s+, A5s-A2s, KTs+, QTs+, JTs, T9s, ATo+, KJo+"),
@@ -93,25 +80,16 @@ function toChartPos(label){
   return "MP";
 }
 
-function facingPreflop(i){
-  const log = (G.actionLog || []).filter(a => a.street === "Preflop");
-  const raises = log.filter(a => a.type === "raise").length;
-  const limpers = log.filter(a => a.type === "call").length;
-  const pos = toChartPos(positionLabel(i));
-  const toCall = callAmount(i);
-  if(raises >= 2) return "three_bet";
-  if(raises === 1) return "one_raise";
-  if(limpers > 0) return "limpers";
-  if(pos === "BB" && toCall === 0) return "none";
-  return "none";
-}
-
-function preflopGTO(i){
-  const p = G.players[i];
-  const key = handKey(p.hole[0], p.hole[1]);
-  const pos = toChartPos(positionLabel(i));
-  const facing = facingPreflop(i);
-  const bb = G.bb;
+/* ============ PURE PREFLOP ============ */
+function preflopGTOPure(hole, posLabel, raises, limpers, toCall, bb){
+  const key = handKey(hole[0], hole[1]);
+  const pos = toChartPos(posLabel);
+  let facing;
+  if(raises >= 2) facing = "three_bet";
+  else if(raises === 1) facing = "one_raise";
+  else if(limpers > 0) facing = "limpers";
+  else if(pos === "BB" && toCall === 0) facing = "none";
+  else facing = "none";
 
   if(facing === "none"){
     if(pos === "BB"){
@@ -127,19 +105,17 @@ function preflopGTO(i){
     }
     return { fold: 1, reasoning: `${key} outside ${pos} RFI range` };
   }
-
   if(facing === "limpers"){
     const chart = RFI[pos] || RFI.MP;
     if(chart.has(key)){
       return { raise: 0.90, call: 0.05, fold: 0.05, sizing: "3.5x + 1bb/limper",
                reasoning: "isolate limpers" };
     }
-    if(pos === "SB" && callAmount(i) <= bb * 0.5){
+    if(pos === "SB" && toCall <= bb * 0.5){
       return { call: 0.70, fold: 0.30, reasoning: "complete small blind" };
     }
     return { fold: 1, reasoning: `${key} outside isolation range` };
   }
-
   if(facing === "one_raise"){
     if(THREE_BET.has(key)){
       const ip = pos === "BTN" || pos === "CO";
@@ -156,7 +132,6 @@ function preflopGTO(i){
     }
     return { fold: 0.90, call: 0.10, reasoning: `${key} below call threshold` };
   }
-
   if(facing === "three_bet"){
     if(FOUR_BET.has(key)){
       return { raise: 0.75, call: 0.25, reasoning: `${key} in 4-bet range` };
@@ -168,11 +143,10 @@ function preflopGTO(i){
     }
     return { fold: 0.95, call: 0.05, reasoning: `${key} folds to 3-bet` };
   }
-
   return { fold: 1 };
 }
 
-/* ============ BOARD ANALYSIS ============ */
+/* ============ BOARD / DRAW / SIZING HELPERS ============ */
 function analyzeBoard(board){
   if(board.length < 3) return { wet: 0, paired: false, monotone: false, connected: false, high: 0, boardSize: board.length };
   const ranks = board.map(rank);
@@ -194,7 +168,6 @@ function analyzeBoard(board){
   wet = clamp(wet, 0, 1);
   return { wet, paired, monotone, connected, high, boardSize: board.length };
 }
-
 function detectDraw(hole, board){
   if(board.length >= 5) return false;
   const all = [...hole, ...board];
@@ -205,9 +178,7 @@ function detectDraw(hole, board){
   for(let i = 0; i+3 < rs.length; i++) if(rs[i+3] - rs[i] <= 4) return true;
   return false;
 }
-
-/* ============ C-BET FREQUENCY ============ */
-function cbetFrequency(texture, ip, madeCat, hasDraw, isAgg){
+function cbetFrequency(texture, ip, madeCat, hasDraw){
   let base;
   if(texture.paired) base = 0.70;
   else if(texture.monotone) base = 0.35;
@@ -222,7 +193,6 @@ function cbetFrequency(texture, ip, madeCat, hasDraw, isAgg){
   if(hasDraw) base += 0.05;
   return clamp(base, 0.15, 0.85);
 }
-
 function optimalSizing(texture, madeCat, ip){
   if(madeCat >= 6) return "overbet";
   if(madeCat >= 4) return texture.wet > 0.6 ? "pot" : "75%";
@@ -230,7 +200,6 @@ function optimalSizing(texture, madeCat, ip){
   if(madeCat === 1) return texture.wet > 0.6 ? "50%" : "33%";
   return texture.wet > 0.6 ? "66%" : "33%";
 }
-
 function riverStrategy(eq, madeCat, texture){
   if(eq > 0.75) return { bet: 0.85, check: 0.15, sizing: madeCat >= 6 ? "overbet" : "75%", role: "value" };
   if(eq > 0.5)  return { bet: 0.35, check: 0.65, sizing: "50%", role: "thin_value" };
@@ -238,7 +207,50 @@ function riverStrategy(eq, madeCat, texture){
   return { bet: 0.40, check: 0.60, sizing: "75%", role: "bluff" };
 }
 
-/* ============ HELPERS ============ */
+/* ============ PURE POSTFLOP ============ */
+function postflopGTOPure(hole, board, pot, toCall, isIP, isAggressor, street, equity, numOpps){
+  const texture = analyzeBoard(board);
+  const madeCat = evaluate([...hole, ...board])[0];
+  const hasDraw = detectDraw(hole, board);
+
+  if(toCall > 0){
+    const betSize = toCall;
+    const potBefore = Math.max(1, pot - betSize);
+    const mdf = potBefore / (potBefore + betSize);
+    const odds = betSize / (pot + betSize);
+    let strategy;
+    if(madeCat >= 3) strategy = { raise: 0.30, call: 0.65, fold: 0.05 };
+    else if(madeCat >= 2) strategy = { raise: 0.10, call: 0.75, fold: 0.15 };
+    else if(madeCat === 1) strategy = { raise: 0.05, call: 0.55, fold: 0.40 };
+    else if(hasDraw) strategy = { raise: 0.15, call: 0.55, fold: 0.30 };
+    else strategy = { raise: 0.05, call: 0.15, fold: 0.80 };
+    if(equity > odds + 0.15){
+      strategy.call = Math.min(1, strategy.call + 0.15);
+      strategy.fold = Math.max(0, strategy.fold - 0.15);
+    } else if(equity < odds - 0.10){
+      strategy.fold = Math.min(1, strategy.fold + 0.20);
+      strategy.call = Math.max(0, strategy.call - 0.20);
+    }
+    return { ...strategy, mdf, odds, equity, madeCategory: madeCat, street,
+             role: madeCat >= 3 ? "strong" : madeCat >= 1 ? "medium" : hasDraw ? "draw" : "air",
+             sizing: strategy.raise >= 0.2 ? "3.5x" : null,
+             reasoning: `MDF ${pct(mdf)}, need ${pct(odds)}, have ${pct(equity)}` };
+  }
+  if(street === "River"){
+    const r = riverStrategy(equity, madeCat, texture);
+    return { ...r, equity, madeCategory: madeCat, street,
+             reasoning: `${r.role} · eq ${pct(equity)} · ${texture.wet > 0.6 ? "wet" : "dry"} board` };
+  }
+  const freq = isAggressor
+    ? cbetFrequency(texture, isIP, madeCat, hasDraw)
+    : 0.35 + (madeCat >= 2 ? 0.30 : 0) + (hasDraw ? 0.15 : 0);
+  const sizing = optimalSizing(texture, madeCat, isIP);
+  return { bet: freq, check: 1 - freq, sizing, equity, madeCategory: madeCat, street,
+           role: madeCat >= 3 ? "value" : madeCat >= 1 ? "thin_value" : hasDraw ? "semi_bluff" : "air",
+           reasoning: `${isAggressor ? "c-bet" : "probe"} ${pct(freq)} · ${sizing} · eq ${pct(equity)}` };
+}
+
+/* ============ LIVE HELPERS ============ */
 function heroIsIP(i){
   const ids = activeIndices().filter(j => !G.players[j].folded && !G.players[j].eliminated);
   if(ids.length <= 1) return true;
@@ -249,62 +261,50 @@ function lastPreflopRaiser(){
   return r ? r.i : -1;
 }
 
-/* ============ POSTFLOP GTO ============ */
+/* ============ LIVE PREFLOP / POSTFLOP ============ */
+function preflopGTO(i){
+  const p = G.players[i];
+  const log = (G.actionLog || []).filter(a => a.street === "Preflop");
+  const raises = log.filter(a => a.type === "raise").length;
+  const limpers = log.filter(a => a.type === "call").length;
+  return preflopGTOPure(p.hole, positionLabel(i), raises, limpers, callAmount(i), G.bb);
+}
 function postflopGTO(i){
   const p = G.players[i];
-  const board = G.board;
-  const texture = analyzeBoard(board);
-  const madeCat = evaluate([...p.hole, ...board])[0];
   const eq = PL.rangeEquity ? PL.rangeEquity(i, 200) : 0.5;
-  const toCall = callAmount(i);
-  const ip = heroIsIP(i);
-  const hasDraw = detectDraw(p.hole, board);
-  const isAgg = lastPreflopRaiser() === i;
-  const street = G.street;
-
-  if(toCall > 0){
-    const betSize = toCall;
-    const potBefore = Math.max(1, G.pot - betSize);
-    const mdf = potBefore / (potBefore + betSize);
-    const odds = betSize / (G.pot + betSize);
-
-    let strategy;
-    if(madeCat >= 3) strategy = { raise: 0.30, call: 0.65, fold: 0.05 };
-    else if(madeCat >= 2) strategy = { raise: 0.10, call: 0.75, fold: 0.15 };
-    else if(madeCat === 1) strategy = { raise: 0.05, call: 0.55, fold: 0.40 };
-    else if(hasDraw) strategy = { raise: 0.15, call: 0.55, fold: 0.30 };
-    else strategy = { raise: 0.05, call: 0.15, fold: 0.80 };
-
-    if(eq > odds + 0.15){
-      strategy.call = Math.min(1, strategy.call + 0.15);
-      strategy.fold = Math.max(0, strategy.fold - 0.15);
-    } else if(eq < odds - 0.10){
-      strategy.fold = Math.min(1, strategy.fold + 0.20);
-      strategy.call = Math.max(0, strategy.call - 0.20);
-    }
-
-    return { ...strategy, mdf, odds, equity: eq, madeCategory: madeCat, street,
-             role: madeCat >= 3 ? "strong" : madeCat >= 1 ? "medium" : hasDraw ? "draw" : "air",
-             sizing: strategy.raise >= 0.2 ? "3.5x" : null,
-             reasoning: `MDF ${pct(mdf)}, need ${pct(odds)}, have ${pct(eq)}` };
-  }
-
-  if(street === "River"){
-    const r = riverStrategy(eq, madeCat, texture);
-    return { ...r, equity: eq, madeCategory: madeCat, street,
-             reasoning: `${r.role} · eq ${pct(eq)} · ${texture.wet > 0.6 ? "wet" : "dry"} board` };
-  }
-
-  const freq = isAgg
-    ? cbetFrequency(texture, ip, madeCat, hasDraw, true)
-    : 0.35 + (madeCat >= 2 ? 0.30 : 0) + (hasDraw ? 0.15 : 0);
-  const sizing = optimalSizing(texture, madeCat, ip);
-  return { bet: freq, check: 1 - freq, sizing, equity: eq, madeCategory: madeCat, street,
-           role: madeCat >= 3 ? "value" : madeCat >= 1 ? "thin_value" : hasDraw ? "semi_bluff" : "air",
-           reasoning: `${isAgg ? "c-bet" : "probe"} ${pct(freq)} · ${sizing} · eq ${pct(eq)}` };
+  const opps = activeIndices().filter(j => j !== i && !G.players[j].folded && !G.players[j].eliminated);
+  return postflopGTOPure(
+    p.hole, G.board, G.pot, callAmount(i),
+    heroIsIP(i), lastPreflopRaiser() === i, G.street, eq, opps.length
+  );
+}
+function analyze(i = 0){
+  return G.street === "Preflop" ? preflopGTO(i) : postflopGTO(i);
 }
 
-/* ============ GRADE ============ */
+/* ============ RECORDED-HAND PATH (for Hand History review) ============ */
+function analyzeRecorded(h, d){
+  if(!h || !d || !h.hole) return null;
+  const hole = h.hole.map(s => ({r: s[0], s: s[1]}));
+  const board = (d.bd || []).map(s => ({r: s[0], s: s[1]}));
+  const bb = h.bb || 1;
+
+  if(d.s === "Preflop"){
+    const preActs = (h.acts || []).slice(0, d.ix).filter(a => a.s === "Preflop");
+    const raises = preActs.filter(a => a.t === "raise").length;
+    const limpers = preActs.filter(a => a.t === "call").length;
+    return preflopGTOPure(hole, d.pos || "", raises, limpers, d.tc || 0, bb);
+  }
+
+  const preActs = (h.acts || []).slice(0, d.ix).filter(a => a.s === "Preflop");
+  const lastPreRaise = preActs.filter(a => a.t === "raise").pop();
+  const isAggressor = !!(lastPreRaise && lastPreRaise.i === 0);
+  const isIP = ["button", "cutoff", "small blind / button"].includes(d.pos || "");
+  const equity = d.eq != null ? d.eq : 0.5;
+  return postflopGTOPure(hole, board, d.pot || 0, d.tc || 0, isIP, isAggressor, d.s, equity, d.k || 1);
+}
+
+/* ============ GRADING / FORMATTING ============ */
 function grade(choice, spot){
   if(!spot) return "unknown";
   const weights = { fold: spot.fold||0, call: spot.call||0, check: spot.check||0, raise: spot.raise||0, bet: spot.bet||0 };
@@ -316,11 +316,6 @@ function grade(choice, spot){
 function gradeLabel(g){
   return g === "aligned" ? "✓ GTO-aligned" : g === "marginal" ? "⚠ Close" : g === "deviates" ? "✗ Deviates" : "";
 }
-
-function analyze(i = 0){
-  return G.street === "Preflop" ? preflopGTO(i) : postflopGTO(i);
-}
-
 function formatStrategy(spot){
   if(!spot) return "";
   const out = [];
@@ -334,7 +329,35 @@ function formatStrategy(spot){
   return s;
 }
 
-/* ============ UI HOOKS ============ */
+/* ============ RENDERED CARD FOR REVIEW ============ */
+function reviewCardHTML(h, d){
+  let spot;
+  try { spot = analyzeRecorded(h, d); } catch(e) { return ""; }
+  if(!spot) return "";
+  const isBet = d.t === "raise" && d.s !== "Preflop" && d.tc === 0;
+  const choice = isBet ? "bet" : d.t;
+  const g = grade(choice, spot);
+  if(g === "unknown") return "";
+  const cls = g === "aligned" ? "ok" : g === "marginal" ? "warn" : "bad";
+  const color = cls === "ok" ? "#3fb950" : cls === "warn" ? "#d29922" : "#f85149";
+  const gradeText = gradeLabel(g);
+  const stratText = formatStrategy(spot);
+  const nm = isBet ? "bet" : d.t;
+  let extra = "";
+  if(spot.mdf){
+    extra = `<br><span class="mut">MDF ${Math.round(spot.mdf*100)}% · Pot odds ${Math.round(spot.odds*100)}% · Equity ${Math.round(spot.equity*100)}%</span>`;
+  } else if(spot.equity != null && d.s !== "Preflop"){
+    extra = `<br><span class="mut">Equity vs range: ${Math.round(spot.equity*100)}%</span>`;
+  }
+  return `<div class="pcard gto-review" style="border-color:${color}">` +
+    `<b>📐 GTO · ${d.s}</b><br>` +
+    `<b style="color:${color}">${gradeText}</b> — you chose <b>${nm}</b>. GTO: ${stratText}` +
+    (spot.reasoning ? `<br><span class="mut">${spot.reasoning}</span>` : "") +
+    extra +
+  `</div>`;
+}
+
+/* ============ LIVE UI (unchanged behavior) ============ */
 function injectGTOCard(){
   if(!G.players?.[0]?.hole?.length) return;
   const mode = $("mode")?.value;
@@ -350,10 +373,9 @@ function injectGTOCard(){
     `<div class="gto-action">${formatStrategy(spot)}</div>` +
     (spot.reasoning ? `<div class="gto-reason">${spot.reasoning}</div>` : "") +
     (spot.mdf ? `<div class="gto-mdf">MDF ${pct(spot.mdf)} · Pot odds ${pct(spot.odds)} · Equity ${pct(spot.equity)}</div>` : "") +
-    (spot.equity && !spot.mdf ? `<div class="gto-mdf">Equity vs range: ${pct(spot.equity)}</div>` : "");
+    (spot.equity != null && !spot.mdf ? `<div class="gto-mdf">Equity vs range: ${pct(spot.equity)}</div>` : "");
   target.insertBefore(card, target.firstChild);
 }
-
 function showVerdict(choice, spot){
   const mode = $("mode")?.value;
   if(mode !== "analysis" && mode !== "learning") return;
@@ -366,7 +388,6 @@ function showVerdict(choice, spot){
   div.innerHTML = `<b>${gradeLabel(g)}</b> — you chose <b>${choice}</b>. GTO: ${formatStrategy(spot)}`;
   target.insertBefore(div, target.firstChild);
 }
-
 function choiceKey(type, spot){
   if(type === "fold" || type === "check" || type === "call") return type;
   if(type === "raise"){
@@ -377,14 +398,14 @@ function choiceKey(type, spot){
   return type;
 }
 
-/* Wrap showDecision: prepend GTO card after the full chain runs */
+/* Wrap showDecision (live card) */
 const _sd = showDecision;
 showDecision = function(){
   _sd.apply(this, arguments);
   try { injectGTOCard(); } catch(e) {}
 };
 
-/* Wrap takeAction: capture pre-action spot, grade after action applied */
+/* Wrap takeAction (live verdict, Learning/Analysis only) */
 const _ta = takeAction;
 takeAction = function(i, type, target){
   const isHero = (i === 0 && G.actionable && G.turn === 0);
@@ -402,6 +423,8 @@ takeAction = function(i, type, target){
 /* ============ PUBLIC API ============ */
 PL.GTO = {
   analyze, preflopGTO, postflopGTO,
+  preflopGTOPure, postflopGTOPure,
+  analyzeRecorded, reviewCardHTML,
   grade, gradeLabel, formatStrategy,
   mdf: (bet, pot) => pot / (pot + bet),
   alpha: (bet, pot) => bet / (pot + bet),
@@ -410,7 +433,7 @@ PL.GTO = {
   RFI, THREE_BET, FOUR_BET,
 };
 
-/* Minimal CSS */
+/* CSS */
 const css = document.createElement("style");
 css.textContent = `
   .gto-card { margin: 8px 0; padding: 8px 10px; border: 1px solid rgba(96,165,250,.4); border-radius: 8px; background: rgba(96,165,250,.08); font-size: 13px; }
@@ -423,6 +446,8 @@ css.textContent = `
   .gto-verdict.ok { background: rgba(63,185,80,.15); color: #3fb950; }
   .gto-verdict.warn { background: rgba(210,153,34,.15); color: #d29922; }
   .gto-verdict.bad { background: rgba(248,81,73,.15); color: #f85149; }
+  .gto-review { margin-top: 8px; }
+  .gto-review .mut { opacity: .75; font-size: 12px; }
 `;
 document.head.appendChild(css);
 })();
