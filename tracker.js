@@ -249,7 +249,7 @@ function decCard(h,d){
  if(d.s==="Preflop"&&PL.chen){const ch=PL.chen(h.hole.map(card));body+=`<br>Hand score ${ch} (typical opening cut-off from ${d.pos}: ${PL.OPEN?.[d.pos]??6})`}
  body+=`<br>You chose: <b>${nm}${d.t==="raise"||d.t==="call"?" "+money(d.a):""}</b>`;
  body+=fl.length?fl.map(f=>`<br><b class="neg">⚠ ${f.title}</b>${f.ev?` (about ${f.ev.toFixed(1)} bb)`:""}<br><span class="mut">${f.tip}</span>`).join(""):`<br><span class="mut">No clear mistake.</span>`;
- return`<div class="pcard"><b>Your decision · ${d.s}</b><br>${body}</div>`;
+  return`<div class="pcard"><b>Your decision · ${d.s}</b><br>${body}</div>` + (PL.GTO ? PL.GTO.reviewCardHTML(h, d) : "");
 }
 function replay(h){
  const A=h.acts,S=stateAt(h,step),c=h.ct0||[],mx=Math.max(0,...c),bbS=c.findIndex(x=>x>0&&x===mx),sbS=c.findIndex((x,i)=>x>0&&i!==bbS),end=step>=A.length;
