@@ -1,16 +1,29 @@
-/* Pocket Lab — adaptive bots (v3). Load AFTER game.js and BEFORE tracker.js.
-   - Bots watch how every player (including you) actually plays and adapt.
-   - Personalities are a starting point; mood, tilt, winning streaks, gear shifts,
-     and "frustration" (a bot that's whiffed on several hands in a row starts to
-     bluff more, at a rate set by its personality) all move them.
-   - Bet/raise sizing scales with personality (agg, overbet, bluff) and hand
-     strength (Chen preflop, Monte-Carlo equity postflop).
-   - Bets are sized in big blinds / pot fractions and rounded to chip (SB) multiples.
-   Set PL.useOld=true in the console to switch back to the original bots. */
+/* Pocket Lab — adaptive bots (v4). Load AFTER game.js and BEFORE tracker.js.
+   Fixes over v3:
+     - Range sampler: cap 80, exhaustion tracking, unbiased for realistic ranges.
+       (v4.1: fixed double-count bug when the second sampled card was at the
+        last deck position.)
+     - shape(): distinguishes kickers, two-pair variants, and draw quality.
+     - Observations now carry context (facing-bet, bet size, wet/dry, IP/OOP).
+     - Initialization guard against double-load.
+     - Confidence intervals + diagnostics on every equity call.
+     - Test suite at the bottom (PL.test()).
+     - v4.1: analysisEquity is NOT overridden, so game.js v6's Analysis panel
+       uses its own range-weighted-combo equity model (consistent with the
+       range % it displays). estimateEquity IS overridden so learning-mode
+       teaching text uses the bots' opponent-range model, not random hands.
+   Strategy layer unchanged from v3: frustration-driven bluff escalation,
+   personality- and strength-scaled sizing, all money rounded to chip (SB)
+   multiples. */
 (function(){
 "use strict";
 const PL = window.PL = window.PL || {};
+if(PL.initialized) return;
+PL.initialized = true;
+
 PL.trials = PL.trials || {pre:110, post:200};
+PL.MAX_ATTEMPTS = PL.MAX_ATTEMPTS || 80;
+PL.stats = {calls:0, exhaustions:0, trials:0, ciWide:0};
 
 if(typeof RANK_INDEX === "undefined"){
   const _R = Array.from(RANKS);
@@ -22,7 +35,7 @@ const lerp = (a,b,t) => a + (b-a)*t;
 const num = x => Number.isFinite(x) ? x : 0;
 
 /* ---------- Hand scores ---------- */
-function chen(h){ // Chen formula; AA=20, 72o=-1
+function chen(h){
  let a=h[0], b=h[1];
  if(rank(a) < rank(b)) [a,b] = [b,a];
  const pts = c => ({A:10,K:8,Q:7,J:6})[c.r] ?? rank(c)/2;
@@ -35,43 +48,11 @@ function chen(h){ // Chen formula; AA=20, 72o=-1
  return Math.ceil(s);
 }
 const OPEN = {
- "early position": 9, "middle position": 8, "cutoff": 6.5,
- "button": 5, "small blind": 6, "big blind": 4, "small blind / button": 3
+ "early position":9, "middle position":8, "cutoff":6.5,
+ "button":5, "small blind":6, "big blind":4, "small blind / button":3
 };
 
-function shape(h, b){ // rough 0..1 hand strength incl. draws; for opponent modeling
- const all = h.concat(b);
- const e = evaluate(all);
- const cat = e[0];
- const br = b.map(rank).sort((x,y) => y-x);
- const be = evaluate(b);
- let s;
- if(cat === 0) s = .04 + Math.max(rank(h[0]), rank(h[1]))/14 * .05;
- else if(cat === 1){
-  const pr = e[1];
-  const mine = h.some(c => rank(c) === pr);
-  if(!mine) s = .06;
-  else if(pr > br[0]) s = .62;
-  else if(pr === br[0]) s = .46 + Math.max(0, ...h.map(rank).filter(r => r !== pr))/14 * .06;
-  else if(pr === br[1]) s = .30;
-  else s = .18;
- }
- else if(cat === 2) s = be[0] >= 1 ? .46 : .66;
- else {
-  s = [0,0,0,.76,.82,.87,.93,.98,1][cat];
-  if(be[0] >= cat && e[1] === be[1]) s = .3;
- }
- if(b.length < 5){
-  const sc = {};
-  all.forEach(c => sc[c.s] = (sc[c.s]||0) + 1);
-  if(Object.entries(sc).some(([su,n]) => n === 4 && h.some(c => c.s === su))) s += .16;
-  const u = [...new Set(all.map(rank))].sort((x,y) => x-y);
-  if(u.includes(14)) u.unshift(1);
-  for(let k=0; k+3<u.length; k++) if(u[k+3]-u[k] === 3){ s += .10; break; }
- }
- return Math.min(1, s);
-}
-function wet(b){ // 0 = dry, 1 = draw-heavy
+function wet(b){
  if(b.length < 3) return 0;
  const sc = {};
  b.forEach(c => sc[c.s] = (sc[c.s]||0) + 1);
@@ -82,37 +63,221 @@ function wet(b){ // 0 = dry, 1 = draw-heavy
  return Math.min(1, (ms >= 3 ? .4 : ms === 2 ? .12 : 0) + conn*.35 + (rs.length < b.length ? -.1 : 0));
 }
 
-/* ---------- Learning how everyone plays ---------- */
+// 0=none, 1=gutshot, 2=open-ended
+function straightDrawQuality(ranks){
+ const rs = new Set(ranks);
+ if(rs.has(14)) rs.add(1);
+ for(let lo=1; lo<=10; lo++){
+  if(rs.has(lo) && rs.has(lo+1) && rs.has(lo+2) && rs.has(lo+3) && rs.has(lo+4)) return 0;
+ }
+ for(let lo=1; lo<=10; lo++){
+  if(rs.has(lo) && rs.has(lo+1) && rs.has(lo+2) && rs.has(lo+3)) return 2;
+ }
+ for(let lo=1; lo<=10; lo++){
+  let present = 0;
+  for(let k=0; k<5; k++) if(rs.has(lo+k)) present++;
+  if(present === 4){
+   for(let k=1; k<4; k++) if(!rs.has(lo+k)) return 1;
+  }
+ }
+ return 0;
+}
+
+// 0..1 hand strength. Enriched from v3:
+//   - Kickers factor into board-pair hands.
+//   - Two-pair variants differentiated (hole+hole, hole+board, board+board).
+//   - Draws scored by quality (strong flush draw, OESD, gutshot).
+function shape(h, b){
+ const all = h.concat(b);
+ const e = evaluate(all);
+ const cat = e[0];
+ const hRanks = h.map(rank).sort((x,y) => y-x);
+ const bRanks = b.map(rank).sort((x,y) => y-x);
+ const cntB = {};
+ b.forEach(c => { const r=rank(c); cntB[r]=(cntB[r]||0)+1; });
+ let s;
+
+ if(cat === 0){
+  s = 0.02 + (hRanks[0]/14)*0.06;
+  if(hRanks[0] === 14 && hRanks[1] >= 12) s += 0.02;
+ }
+ else if(cat === 1){
+  const pr = e[1];
+  const bPair = cntB[pr] || 0;
+  if(bPair >= 2){
+   // Pair on the board: our hand is kicker-driven
+   const kickers = hRanks.filter(r => r !== pr);
+   const bKickers = bRanks.filter(r => r !== pr);
+   const myTop = kickers[0] || 0;
+   const bTop = bKickers[0] || 0;
+   s = 0.06 + (myTop/14)*0.12;
+   if(myTop > bTop) s += 0.06;
+   if((kickers[1]||0) > (bKickers[1]||0)) s += 0.03;
+  } else if(h.some(c => rank(c) === pr)){
+   if(pr > bRanks[0]) s = 0.58 + (pr/14)*0.10;               // overpair
+   else if(pr === bRanks[0]) s = 0.42 + (pr/14)*0.08;        // top pair
+   else s = 0.28 + (pr/14)*0.10;                             // lower pair
+   if(pr === bRanks[0]){
+    const kicker = hRanks.find(r => r !== pr) || 0;
+    if(kicker > (bRanks[1]||0)) s += 0.04;
+   }
+  } else s = 0.14;
+ }
+ else if(cat === 2){
+  const pr1 = e[1], pr2 = e[2];
+  const b1 = cntB[pr1] || 0, b2 = cntB[pr2] || 0;
+  const boardPairsCount = (b1 >= 2 ? 1 : 0) + (b2 >= 2 ? 1 : 0);
+  if(boardPairsCount >= 2){
+   s = 0.30 + (hRanks[0]/14)*0.10;                           // both pairs on board
+  } else if(boardPairsCount === 1){
+   s = 0.58 + (pr1/14)*0.12;                                 // one pair from hole
+   if(pr1 === 14) s += 0.05;
+  } else {
+   s = 0.68 + (pr1/14)*0.12;                                 // both pairs from hole
+  }
+ }
+ else if(cat === 3){
+  const pr = e[1];
+  const inHole = h.filter(c => rank(c) === pr).length;
+  const inBoard = b.filter(c => rank(c) === pr).length;
+  if(inBoard >= 2) s = 0.55 + (hRanks[0]/14)*0.08;           // trips on board
+  else if(inHole === 2) s = 0.75 + (pr/14)*0.15;             // set
+  else {
+   const kicker = hRanks.find(r => r !== pr) || 0;
+   s = 0.68 + (pr/14)*0.12 + (kicker/14)*0.05;
+  }
+ }
+ else if(cat === 4) s = 0.72 + (e[1]/14)*0.18;
+ else if(cat === 5){
+  s = 0.82 + (e[1]/14)*0.10;
+  const scB = {};
+  b.forEach(c => scB[c.s] = (scB[c.s]||0) + 1);
+  if(Math.max(0, ...Object.values(scB)) >= 4) s = 0.72 + (hRanks[0]/14)*0.08;
+ }
+ else if(cat === 6) s = 0.88 + (e[1]/14)*0.10;
+ else if(cat === 7) s = 0.96 + (e[1]/14)*0.04;
+ else if(cat === 8) s = 1.0;
+ else s = 0;
+
+ if(b.length < 5 && cat < 5){
+  // Flush draw
+  const sc = {};
+  all.forEach(c => sc[c.s] = (sc[c.s]||0) + 1);
+  let fDraw = 0;
+  for(const [su, n] of Object.entries(sc)){
+   if(n === 4){
+    const holeSuited = h.filter(c => c.s === su).length;
+    if(holeSuited === 2) fDraw = Math.max(fDraw, 0.14);
+    else if(holeSuited === 1) fDraw = Math.max(fDraw, 0.08);
+    else fDraw = Math.max(fDraw, 0.03);
+   }
+  }
+  s += fDraw;
+  // Straight draws
+  const sd = straightDrawQuality([...new Set(all.map(rank))]);
+  if(sd === 2) s += 0.08;
+  else if(sd === 1) s += 0.04;
+ }
+ return Math.min(1, s);
+}
+
+/* ---------- Observations (context-aware) ---------- */
 PL.obs = [];
 let obsG = null;
-const ob = i => PL.obs[i] || (PL.obs[i] = {h:0,vp:0,pf:0,fo:0,ca:0,ra:0});
+const OBS_KEYS = [
+ "h","vp","pf",
+ "foFacingBet","caFacingBet","raFacingBet",
+ "foNoBet","caNoBet","raNoBet",
+ "foSmall","foBig","caSmall","caBig",
+ "foWet","foDry","caWet","caDry","raWet","raDry",
+ "foIP","foOOP","caIP","caOOP","raIP","raOOP"
+];
+const ob = i => {
+ if(!PL.obs[i]){
+  const o = {};
+  for(const k of OBS_KEYS) o[k] = 0;
+  PL.obs[i] = o;
+ }
+ return PL.obs[i];
+};
 function model(i){
  const o = ob(i);
+ const dtb = (a,b,pa,pb) => (a + pa) / (a + b + pb);
  return {
   n: o.h,
   vpip: (o.vp + 1.8) / (o.h + 6),
   pfr:  (o.pf + .9)  / (o.h + 6),
-  ftb:  (o.fo + 2.25) / (o.fo + o.ca + 5),
-  af:   (o.ra + 3) / (o.ca + 3)
+  ftb:      dtb(o.foFacingBet, o.caFacingBet, 2.25, 5),
+  ftbBig:   dtb(o.foBig, o.caBig, 1.5, 4),
+  ftbSmall: dtb(o.foSmall, o.caSmall, 1.5, 4),
+  af:   (o.raFacingBet + 3) / (o.caFacingBet + 3),
+  afIP: dtb(o.raIP, o.caIP, 1.5, 3) * 3,
+  afOOP: dtb(o.raOOP, o.caOOP, 1.5, 3) * 3,
+  wetAF: dtb(o.raWet, o.caWet, 1.5, 3) * 3,
+  dryAF: dtb(o.raDry, o.caDry, 1.5, 3) * 3
  };
 }
 function learn(){
- // Decay prior stats each hand so the model tracks RECENT play (≈33-hand window)
  for(const o of PL.obs){
   if(!o) continue;
-  for(const k of ["h","vp","pf","fo","ca","ra"]) o[k] *= .97;
+  for(const k of OBS_KEYS) o[k] *= .97;
  }
- const f = {};
- for(const a of G.actionLog || []){
+ const seenH = new Set(), seenV = new Set(), seenR = new Set();
+ let street = null, facingBet = false, facingBetSize = 0, potSize = 0;
+ const log = G.actionLog || [];
+
+ for(let idx = 0; idx < log.length; idx++){
+  const a = log[idx];
   const o = ob(a.i);
-  const x = f[a.i] || (f[a.i] = {});
-  if(!x.h){ x.h = 1; o.h++; }
-  if(a.street === "Preflop"){
-   if((a.type === "call" || a.type === "raise") && !x.v){ x.v = 1; o.vp++; }
-   if(a.type === "raise" && !x.r){ x.r = 1; o.pf++; }
-  } else if(a.type === "fold") o.fo++;
-  else if(a.type === "call") o.ca++;
-  else if(a.type === "raise") o.ra++;
+  if(!seenH.has(a.i)){ seenH.add(a.i); o.h++; }
+  if(a.street !== street){
+   street = a.street;
+   facingBet = false;
+   facingBetSize = 0;
+   potSize = a.pot || potSize;
+  }
+  const boardLen = street === "Preflop" ? 0 : street === "Flop" ? 3 : street === "Turn" ? 4 : 5;
+  const wetness = wet(G.board.slice(0, boardLen)) > 0.5;
+  const inStreet = log.filter(x => x.street === street);
+  const myLast = inStreet.map((x,k) => x.i === a.i ? k : -1).filter(k => k >= 0).pop();
+  const after = myLast != null ? inStreet.slice(myLast + 1) : [];
+  const IP = after.filter(x => x.type !== "fold").length === 0;
+
+  if(street === "Preflop"){
+   if((a.type === "call" || a.type === "raise") && !seenV.has(a.i)){ seenV.add(a.i); o.vp++; }
+   if(a.type === "raise" && !seenR.has(a.i)){ seenR.add(a.i); o.pf++; }
+  } else {
+   if(facingBet){
+    if(a.type === "fold"){
+     o.foFacingBet++;
+     if(facingBetSize > potSize * 0.5) o.foBig++; else o.foSmall++;
+    } else if(a.type === "call"){
+     o.caFacingBet++;
+     if(facingBetSize > potSize * 0.5) o.caBig++; else o.caSmall++;
+    } else if(a.type === "raise"){
+     o.raFacingBet++;
+    }
+   } else {
+    if(a.type === "fold") o.foNoBet++;
+    else if(a.type === "call") o.caNoBet++;
+    else if(a.type === "raise") o.raNoBet++;
+   }
+   if(IP){
+    if(a.type === "fold") o.foIP++; else if(a.type === "call") o.caIP++; else if(a.type === "raise") o.raIP++;
+   } else {
+    if(a.type === "fold") o.foOOP++; else if(a.type === "call") o.caOOP++; else if(a.type === "raise") o.raOOP++;
+   }
+   if(wetness){
+    if(a.type === "fold") o.foWet++; else if(a.type === "call") o.caWet++; else if(a.type === "raise") o.raWet++;
+   } else {
+    if(a.type === "fold") o.foDry++; else if(a.type === "call") o.caDry++; else if(a.type === "raise") o.raDry++;
+   }
+  }
+  if(a.type === "raise"){
+   facingBet = true;
+   facingBetSize = a.amount || 0;
+   potSize = a.pot || potSize;
+  }
  }
 }
 const _nh = newHand;
@@ -154,36 +319,55 @@ function oppAccept(j){
   return (w ? preAcc(h) : 1) * (s >= t ? 1 : Math.exp(-(t - s)*6));
  };
 }
-function rangeEquity(i, trials){
+
+// Detailed equity: {equity, se, ciLow, ciHigh, trials, attempts, exhaustions}
+function rangeEquityDetailed(i, trials){
  const me = G.players[i];
- if(!me || me.hole.length < 2) return .5;
+ if(!me || me.hole.length < 2) return {equity:.5, se:0, ciLow:.5, ciHigh:.5, trials:0, attempts:0, exhaustions:0};
  const opps = activeIndices().filter(j => j !== i && !G.players[j].folded);
- if(!opps.length) return 1;
- trials = trials || (G.board.length ? PL.trials.post : PL.trials.pre);
+ if(!opps.length) return {equity:1, se:0, ciLow:1, ciHigh:1, trials:0, attempts:0, exhaustions:0};
+ const targetTrials = trials || (G.board.length ? PL.trials.post : PL.trials.pre);
  const known = new Set([...me.hole, ...G.board].map(K));
  const d = makeDeck().filter(c => !known.has(K(c)));
  const M = d.length;
  const acc = opps.map(oppAccept);
  const sw = (a,b) => { const t=d[a]; d[a]=d[b]; d[b]=t; };
- let tot = 0, n = 0;
- for(let t=0; t<trials; t++){
+ let tot = 0, sumSq = 0, n = 0, attempts = 0, exhaustions = 0;
+ const maxAttempts = targetTrials * 3;
+
+ while(n < targetTrials && attempts < maxAttempts){
+  attempts++;
   let m = M;
   const hs = [];
+  let failed = false;
   for(const f of acc){
-   let h = null;
-   for(let at=0; at<6; at++){
-    sw(Math.random()*m|0, m-1);
-    sw(Math.random()*(m-1)|0, m-2);
-    h = [d[m-1], d[m-2]];
-    if(Math.random() < f(h, G.board)) break;
+   let found = false;
+   for(let at = 0; at < PL.MAX_ATTEMPTS; at++){
+    const a = Math.random()*m|0;
+    const b = Math.random()*(m-1)|0;
+    const bb = b >= a ? b+1 : b;
+    const h = [d[a], d[bb]];
+    if(Math.random() < f(h, G.board)){
+     // Swap used card at `a` to the end (m-1).
+     sw(a, m-1);
+     // After that swap, used card 2 sits at `bb` — unless bb === m-1, in
+     // which case it was just displaced to position `a`.
+     const bbPos = (bb === m-1) ? a : bb;
+     if(bbPos !== m-2) sw(bbPos, m-2);
+     m -= 2;
+     hs.push(h);
+     found = true;
+     break;
+    }
    }
-   m -= 2;
-   hs.push(h);
+   if(!found){ exhaustions++; failed = true; break; }
   }
+  if(failed) continue;
   const run = G.board.slice();
   while(run.length < 5){
-   sw(Math.random()*m|0, m-1);
-   run.push(d[m-1]);
+   const k = Math.random()*m|0;
+   run.push(d[k]);
+   sw(k, m-1);
    m--;
   }
   const mine = evaluate(me.hole.concat(run));
@@ -193,20 +377,32 @@ function rangeEquity(i, trials){
    if(c < 0){ lose = true; break; }
    if(c === 0) ties++;
   }
-  if(!lose) tot += 1/(ties+1);
+  const eq = lose ? 0 : 1/(ties+1);
+  tot += eq;
+  sumSq += eq * eq;
   n++;
  }
- return n ? tot/n : .5;
+ PL.stats.calls++;
+ PL.stats.exhaustions += exhaustions;
+ PL.stats.trials += n;
+ const mean = n ? tot/n : .5;
+ const variance = n > 1 ? Math.max(0, (sumSq - n*mean*mean) / (n - 1)) : 0;
+ const se = Math.sqrt(variance / Math.max(1, n));
+ const ciLow = Math.max(0, mean - 1.96*se);
+ const ciHigh = Math.min(1, mean + 1.96*se);
+ if(ciHigh - ciLow > 0.15) PL.stats.ciWide++;
+ return {equity: mean, se, ciLow, ciHigh, trials: n, attempts, exhaustions};
 }
+function rangeEquity(i, trials){ return rangeEquityDetailed(i, trials).equity; }
 
 /* ---------- Living personalities + frustration ---------- */
 function style(i){
  const p = G.players[i];
  const b = $("personalityEnabled").checked ? p.personality : PERSONALITIES[8];
  const m = p.mind || (p.mind = {
-  h: -1, start: null, tilt: 0, conf: 0,
-  a: 0, b: 0, l: 0, gear: 0, left: 0,
-  frust: 0, aggrThisHand: false, _escal: 0
+  h:-1, start:null, tilt:0, conf:0,
+  a:0, b:0, l:0, gear:0, left:0,
+  frust:0, aggrThisHand:false, _escal:0
  });
  if(m.h !== G.hand){
   const prevH = m.h;
@@ -218,10 +414,6 @@ function style(i){
    m.conf = clamp(m.conf*.85 + (d > 12 ? .3 : 0), 0, 1);
   }
   m.start = st;
-  // Frustration: consecutive passive hands since last aggression.
-  // - If the last time we saw this bot it was aggressive, frust resets to
-  //   the number of hands it's been skipped since (all passive).
-  // - Otherwise, +1 for the prior hand plus any skipped hands.
   if(prevH >= 0){
    const missed = G.hand - prevH - 1;
    if(m.aggrThisHand) m.frust = missed;
@@ -229,21 +421,16 @@ function style(i){
    if(m.frust > 12) m.frust = 12;
   }
   m.aggrThisHand = false;
-  // Random drift
   for(const k of ["a","b","l"]) m[k] = clamp(m[k]*.9 + (Math.random()-.5)*.16, -.3, .3);
-  // Gear shifts
   if(--m.left <= 0){
    m.gear = Math.random() < .4 ? (Math.random() < .5 ? 1 : -1) : 0;
    m.left = 8 + (Math.random()*20|0);
   }
-  // Frustration escalation stored once per hand.
-  // Step = 2.5% per missed hand × personality (Nit ≈ 1.6%, Maniac ≈ 5%)
   const escalMul = 0.5 + num(b.bluff) * 3;
   m._escal = Math.min(m.frust||0, 10) * 0.025 * escalMul;
  }
- // Sanitize (guards against NaN from any future source)
- m.a = num(m.a); m.b = num(m.b); m.l = num(m.l);
- m.tilt = num(m.tilt); m.conf = num(m.conf); m.gear = num(m.gear);
+ m.a=num(m.a); m.b=num(m.b); m.l=num(m.l);
+ m.tilt=num(m.tilt); m.conf=num(m.conf); m.gear=num(m.gear);
  const tight = clamp(1 - 2.2 * num(b.vpip), 0, 1) * 0.06;
  const S = {
   name: b.name,
@@ -251,9 +438,7 @@ function style(i){
   bluff: clamp(.06 + .75*b.bluff + m.b + .2*m.tilt + .08*m.gear + (m._escal||0), .03, .92),
   call:  clamp(b.call + m.l*.5 + .1*m.tilt, .05, 1),
   vpip:  clamp(b.vpip + m.l*.25 + .12*m.tilt + .06*m.gear, .06, .95),
-  overbet: b.overbet,
-  trap: b.trap,
-  tight: tight
+  overbet: b.overbet, trap: b.trap, tight: tight
  };
  if(b.name === "The Explorer"){
   S.agg   = clamp(S.agg   + (Math.random()-.5)*.5, .12, 1);
@@ -277,7 +462,7 @@ function preAggressor(){
 }
 const chip = () => Math.max(1, G.sb);
 const rnd  = x => Math.max(chip(), Math.round(x/chip())*chip());
-const MIN_BET = () => Math.max(G.sb, G.bb * .5); // postflop min bet ≈ 1 SB (tune if needed)
+const MIN_BET = () => Math.max(G.sb, G.bb * .5);
 
 function commitTo(i, target){
  const p = G.players[i];
@@ -287,7 +472,6 @@ function commitTo(i, target){
  return Math.min(max, t);
 }
 const betTo = (i, frac) => commitTo(i, Math.max(G.bb, G.pot * frac * (.92 + Math.random()*.16)));
-
 function raiseTo(i, big, S){
  S = S || style(i);
  const base = (isIP(i) ? 2.4 : 3) * (0.9 + 0.3*S.agg);
@@ -323,15 +507,14 @@ function preflop(i, p, S, skill){
     : ["check", 0];
   }
   const thr = (OPEN[pos] ?? 6) + shift;
-  // Open sizing: personality × strength (chen 10+ = small bump, 12+ = bigger bump)
   const openMul = (0.9 + 0.3*S.agg) * (ch >= 12 ? 1.15 : ch >= 10 ? 1.05 : 1);
   const open = () => ["raise", commitTo(i, bb*((pos === "small blind" ? 3 : 2.2 + Math.random()*.7) * openMul + limpers))];
   if(ch >= thr){
    if(S.agg < .35 && S.call > .6 && !limpers && Math.random() < .5) return cc();
    return Math.random() < .78 + .2*S.agg ? open() : cc();
   }
-  if(late && ch >= thr - 2.5 && Math.random() < S.bluff*.7 + .12) return open();           // steal
-  if(limpers && pos !== "early position" && ch >= thr - 2 && Math.random() < S.agg*.5) return open(); // isolate
+  if(late && ch >= thr - 2.5 && Math.random() < S.bluff*.7 + .12) return open();
+  if(limpers && pos !== "early position" && ch >= thr - 2 && Math.random() < S.agg*.5) return open();
   if(ch >= thr - 1.5 && odds < .2 && S.call > .5) return cc();
   return fc();
  }
@@ -380,12 +563,10 @@ function postflop(i, p, S, skill){
   const bettor = [...G.actionLog].reverse().find(a => a.street === st && a.type === "raise");
   let need = odds + .02 + (1 - S.call)*.07 - (S.call - .5)*.14 + S.tight;
   if(bettor && bettor.i !== i) need -= clamp((model(bettor.i).af - 1.5)*.025, 0, .06) * adapt;
-  // Value raise (personality × strength sizing happens inside raiseTo)
   if(eq >= .72 + .03*(k-1) && spr > .6 && Math.random() < .4 + .55*S.agg
      && !(S.trap > .6 && !river && Math.random() < S.trap*.6)){
    return ["raise", raiseTo(i, eq > .86, S)];
   }
-  // Semi-bluff / check-raise; strong draws size up
   if(!river && eq > .24 && eq < .5
      && Math.random() < S.bluff*.55*foldMul*(k === 1 ? 1 : .4)*(ip ? 1 : .8)){
    return ["raise", raiseTo(i, eq > .4, S)];
@@ -398,17 +579,15 @@ function postflop(i, p, S, skill){
   if(k === 1 && Math.random() < S.bluff*.10*foldMul) return ["raise", raiseTo(i, true, S)];
   return ["fold", 0];
  }
- // No bet to call: value bet, c-bet, barrel, stab, bluff
  const valueThr = .56 + .04*(k-1) - (S.agg - .5)*.12 - (ip ? .02 : 0) - station*.25 + S.tight;
  if(eq >= valueThr){
   if(S.trap > .6 && eq > .8 && !river && Math.random() < S.trap*.55) return ["check", 0];
   if(spr < 1.2 && eq > .6) return ["raise", p.streetBet + p.stack];
   if(Math.random() < .62 + .36*S.agg){
    let fr = (eq > .82 ? .66 + Math.random()*.34 : .4 + Math.random()*.3) + wt*.2;
-   fr *= (0.85 + 0.35*S.agg);      // personality
-   fr *= (ip ? 1.05 : 0.95);        // position
-   if(eq > .92) fr *= 1.10;         // nuts size up
-   else if(eq < .75) fr *= 0.90;    // thin value sizes down
+   fr *= (0.85 + 0.35*S.agg);
+   fr *= (ip ? 1.05 : 0.95);
+   if(eq > .92) fr *= 1.10; else if(eq < .75) fr *= 0.90;
    if(eq > .82 && Math.random() < S.overbet*.35) fr = Math.max(fr, 1.1 + Math.random()*.3);
    return ["raise", betTo(i, fr)];
   }
@@ -426,7 +605,7 @@ function postflop(i, p, S, skill){
  else if(eq > .42) bl *= .35;
  if(Math.random() < clamp(bl, 0, .92)){
   const bfr = (0.33 + Math.random()*0.4 + (river ? .15 : 0) + wt*.1)
-              * (0.9 + 0.3*S.agg + 0.3*S.bluff);   // bluffers size up their bluffs
+              * (0.9 + 0.3*S.agg + 0.3*S.bluff);
   return ["raise", betTo(i, bfr)];
  }
  return ["check", 0];
@@ -464,13 +643,100 @@ botDecision = function(i){
  }
 };
 
-// NOTE: these now return hero equity against modeled opponent ranges
-// (not vs. random hands). Both args are Monte-Carlo trial counts.
+// NOTE: hero equity against modeled ranges (not vs. random hands).
+// estimateEquity IS overridden so learning-mode teaching text uses the bots'
+// opponent-range model. analysisEquity is intentionally NOT overridden here,
+// so game.js v6's Analysis panel uses its own range-weighted-combo model
+// (which matches the "Estimated range X%" it displays next to the equity).
 estimateEquity = function(t){ return rangeEquity(0, t); };
-analysisEquity = function(t){ return rangeEquity(0, t); };
+
+/* ---------- Test suite ---------- */
+PL.test = function(){
+ const tests = [];
+ const T = (name, fn) => tests.push({name, fn});
+ const card = (r, s) => ({r, s});
+ const close = (a, b, eps = .05) => Math.abs(a - b) < eps;
+
+ T("shape: board pair + ace kicker > board pair + low kicker", () => {
+  const board3 = [card("8","h"), card("8","s"), card("K","d")];
+  const strong = shape([card("A","c"), card("Q","d")], board3);
+  const weak = shape([card("5","c"), card("4","d")], board3);
+  if(!(strong > weak)) throw new Error(`strong=${strong.toFixed(3)} weak=${weak.toFixed(3)}`);
+ });
+ T("shape: board-pair kicker hand > pure air on same board", () => {
+  const board3 = [card("8","h"), card("8","s"), card("K","d")];
+  const kickers = shape([card("A","c"), card("Q","d")], board3);
+  const air = shape([card("3","c"), card("2","d")], board3);
+  if(!(kickers > air)) throw new Error(`kickers=${kickers.toFixed(3)} air=${air.toFixed(3)}`);
+ });
+ T("shape: two pair from hole > two pair from board", () => {
+  const holeTwoPair = shape([card("K","d"), card("Q","c")],
+                            [card("K","h"), card("Q","s"), card("7","d")]);
+  const boardTwoPair = shape([card("A","c"), card("5","d")],
+                             [card("K","h"), card("K","s"), card("Q","d")]);
+  if(!(holeTwoPair > boardTwoPair))
+   throw new Error(`hole=${holeTwoPair.toFixed(3)} board=${boardTwoPair.toFixed(3)}`);
+ });
+ T("shape: overpair > top pair > underpair", () => {
+  const board = [card("8","h"), card("6","s"), card("2","d")];
+  const over  = shape([card("K","c"), card("K","d")], board);
+  const top   = shape([card("8","c"), card("A","d")], board);
+  const under = shape([card("5","c"), card("5","d")], board);
+  if(!(over > top && top > under))
+   throw new Error(`over=${over.toFixed(3)} top=${top.toFixed(3)} under=${under.toFixed(3)}`);
+ });
+ T("shape: flush draw bonus > gutshot > no draw (same made hand)", () => {
+  const flushBoard = [card("8","h"), card("5","h"), card("2","h")];
+  const gutBoard   = [card("8","h"), card("6","s"), card("5","c")];
+  const dryBoard   = [card("8","h"), card("6","s"), card("2","c")];
+  const f = shape([card("8","c"), card("K","h")], flushBoard);
+  const g = shape([card("8","c"), card("7","d")], gutBoard);
+  const d = shape([card("8","c"), card("K","d")], dryBoard);
+  if(!(f > g && g > d))
+   throw new Error(`f=${f.toFixed(3)} g=${g.toFixed(3)} d=${d.toFixed(3)}`);
+ });
+ T("straightDrawQuality: OESD vs gutshot vs none", () => {
+  const oesd = straightDrawQuality([5,6,7,8]);
+  const gut  = straightDrawQuality([5,6,7,9]);
+  const none = straightDrawQuality([5,6,8,10]);
+  if(oesd !== 2) throw new Error(`oesd=${oesd}`);
+  if(gut !== 1) throw new Error(`gut=${gut}`);
+  if(none !== 0) throw new Error(`none=${none}`);
+ });
+ T("straightDrawQuality: already-straight returns 0", () => {
+  const s = straightDrawQuality([5,6,7,8,9]);
+  if(s !== 0) throw new Error(`already-straight should be 0, got ${s}`);
+ });
+ T("rangeEquityDetailed returns a valid CI", () => {
+  if(typeof G === "undefined" || !G.players || G.players.length === 0) return;
+  const me = G.players.findIndex(p => p && p.hole && p.hole.length === 2);
+  if(me < 0) return;
+  const r = rangeEquityDetailed(me, 60);
+  if(!(r.ciLow <= r.equity && r.equity <= r.ciHigh))
+   throw new Error(`CI invalid: ${JSON.stringify(r)}`);
+  if(r.se < 0 || r.se > 0.5) throw new Error(`SE out of range: ${r.se}`);
+ });
+
+ let passed = 0;
+ for(const t of tests){
+  try { t.fn(); passed++; }
+  catch(e){ console.error("FAIL:", t.name, "—", e.message); }
+ }
+ console.log(`[bots] ${passed}/${tests.length} tests passed`);
+ return passed === tests.length;
+};
+
+// Diagnostics
+PL.mind = i => G.players[i] && G.players[i].mind;
+PL.statsReset = () => { PL.stats = {calls:0, exhaustions:0, trials:0, ciWide:0}; };
+PL.equityStats = () => ({
+ ...PL.stats,
+ exhaustionRate: PL.stats.calls ? PL.stats.exhaustions / PL.stats.calls : 0,
+ ciWideRate: PL.stats.calls ? PL.stats.ciWide / PL.stats.calls : 0
+});
 
 Object.assign(PL, {
- chen, OPEN, shape, rangeEquity, model, style,
- mind: i => G.players[i] && G.players[i].mind
+ chen, OPEN, shape, straightDrawQuality, wet,
+ rangeEquity, rangeEquityDetailed, model, style
 });
 })();
