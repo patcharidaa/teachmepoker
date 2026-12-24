@@ -1,10 +1,5 @@
-/* Pocket Lab — Simplified GTO Engine (v2).
+/* Pocket Lab — Simplified GTO Engine (v3).
    Load AFTER bots.js and BEFORE tracker.js.
-   Add one line to index.html: <script src="gto.js"></script>
-
-   v2 adds the recorded-hand path so GTO is available in Hand History review
-   for ALL modes (Standard, Casual, Tough, Expert included).
-   Live display is unchanged: Learning + Analysis show the card on your turn.
 */
 (function(){
 "use strict";
@@ -357,6 +352,109 @@ function reviewCardHTML(h, d){
   `</div>`;
 }
 
+/* ============ FULL REVIEW ANALYSIS PANEL ============ */
+function reviewAnalysisPanelHTML(h, d){
+  if(!h || !d || !h.hole) return "";
+  const hole  = h.hole.map(s => ({r: s[0], s: s[1]}));
+  const board = (d.bd || []).map(s => ({r: s[0], s: s[1]}));
+  const street = d.s || "?";
+  const pos    = d.pos || "";
+  const pot    = d.pot || 0;
+  const toCall = d.tc || 0;
+  const eq     = d.eq != null ? d.eq : null;
+  const odds   = toCall ? toCall / (pot + toCall) : 0;
+
+  let handName = "", hasDraw = false;
+  if(board.length >= 3){
+    const e = evaluate([...hole, ...board]);
+    handName = ["High card","Pair","Two pair","Three of a kind","Straight","Flush","Full house","Four of a kind","Straight flush"][e[0]];
+    if(board.length < 5) hasDraw = detectDraw(hole, board);
+  }
+
+  const prevActs = (h.acts || []).slice(0, d.ix).filter(a => a.i !== 0);
+  let lastOpp = null;
+  for(let i = prevActs.length - 1; i >= 0; i--){
+    if(prevActs[i].t !== "fold"){ lastOpp = prevActs[i]; break; }
+  }
+
+  let oppRead;
+  if(!lastOpp){
+    oppRead = `<span class="analysis-muted">No opponent action yet. The read starts with position and personality-adjusted starting ranges.</span>`;
+  } else {
+    const oppName = h.names[lastOpp.i] || "Opponent";
+    const oppPers = h.pers[lastOpp.i] || "";
+    const nm = oppName + (oppPers ? ` (${oppPers})` : "");
+    let actDesc, interp;
+    if(lastOpp.t === "raise"){
+      actDesc = `raised to ${money(lastOpp.a)}`;
+      interp  = "The raise concentrates their range toward stronger made hands and credible draws, but aggressive personalities retain more bluffs.";
+    } else if(lastOpp.t === "call"){
+      actDesc = `called ${money(lastOpp.a)}`;
+      interp  = "The call removes many very weak hands while retaining pairs, draws and medium-strength holdings.";
+    } else if(lastOpp.t === "check"){
+      actDesc = "checked";
+      interp  = "The check keeps a broad range; it is not evidence that the player has nothing.";
+    } else {
+      actDesc = lastOpp.t;
+      interp  = "";
+    }
+    oppRead = `<b>${nm} ${actDesc}.</b> ${interp}`;
+  }
+
+  let spot = null;
+  try { spot = analyzeRecorded(h, d); } catch(e) { spot = null; }
+
+  let probs = null, sizingText = "", reasoning = "";
+  if(spot){
+    probs = {};
+    if(spot.raise) probs.raise = spot.raise;
+    if(spot.bet)   probs.bet   = spot.bet;
+    if(spot.call)  probs.call  = spot.call;
+    if(spot.check) probs.check = spot.check;
+    if(spot.fold)  probs.fold  = spot.fold;
+    if(spot.sizing)    sizingText = spot.sizing;
+    if(spot.reasoning) reasoning  = spot.reasoning;
+  }
+
+  const probRows = probs && Object.keys(probs).length
+    ? Object.entries(probs)
+        .sort((a,b) => b[1] - a[1])
+        .map(([k,v]) => `<div class="prob-row"><span>${k[0].toUpperCase()+k.slice(1)}</span><div class="prob-track"><div class="prob-fill" style="width:${Math.round(v*100)}%"></div></div><strong>${pct(v)}</strong></div>`)
+        .join("")
+    : `<span class="analysis-muted">No GTO recommendation available for this spot.</span>`;
+
+  let bestActionHTML = "";
+  if(probs && Object.keys(probs).length){
+    const best = Object.entries(probs).sort((a,b) => b[1] - a[1])[0];
+    const k = best[0];
+    let label = k[0].toUpperCase() + k.slice(1);
+    if(k === "bet" && street === "Preflop") label = "Raise";
+    if(k === "raise" && street !== "Preflop" && !toCall) label = "Bet";
+    if(sizingText) label += ` (${sizingText})`;
+    bestActionHTML = `<div class="analysis-optimal">Highest-weight action: ${label} · ${pct(best[1])}</div>`;
+  }
+
+  const situationParts = [pos || "unknown position"];
+  if(handName) situationParts.push(handName);
+  if(hasDraw)  situationParts.push("flush / straight potential");
+  situationParts.push(`Pot ${money(pot)}`);
+  if(toCall)   situationParts.push(`Call ${money(toCall)}`);
+
+  const eqDisplay = eq != null ? pct(eq) : "–";
+  const needText  = toCall ? `You need <b>${pct(odds)}</b> equity to call.` : "No call is required.";
+
+  return `<div class="analysis-head"><b>📡 GTO Analysis</b><span class="analysis-muted">${street} · range-weighted</span></div>` +
+    `<div class="analysis-card"><b>What the table sees</b><br>${oppRead}<br><br><b>Your situation</b><br>${situationParts.join(" · ")}</div>` +
+    `<div class="analysis-grid">` +
+      `<div class="analysis-card"><b>Estimated equity</b><div style="font-size:25px;font-weight:800">${eqDisplay}</div>${needText}</div>` +
+      `<div class="analysis-card"><b>Recommended action mix</b>${probRows}</div>` +
+    `</div>` +
+    `<div class="analysis-card">${bestActionHTML}` +
+      (reasoning ? `<div class="analysis-note">${reasoning}</div>` : "") +
+      `<div class="analysis-muted">GTO heuristic: range-weighted action mix. Not a full solver — treats reads, position and texture via simplified lookup tables.</div>` +
+    `</div>`;
+}
+
 /* ============ LIVE UI (unchanged behavior) ============ */
 function injectGTOCard(){
   if(!G.players?.[0]?.hole?.length) return;
@@ -424,7 +522,7 @@ takeAction = function(i, type, target){
 PL.GTO = {
   analyze, preflopGTO, postflopGTO,
   preflopGTOPure, postflopGTOPure,
-  analyzeRecorded, reviewCardHTML,
+  analyzeRecorded, reviewCardHTML, reviewAnalysisPanelHTML,
   grade, gradeLabel, formatStrategy,
   mdf: (bet, pot) => pot / (pot + bet),
   alpha: (bet, pot) => bet / (pot + bet),
@@ -433,7 +531,7 @@ PL.GTO = {
   RFI, THREE_BET, FOUR_BET,
 };
 
-/* CSS */
+/* CSS: live card styles */
 const css = document.createElement("style");
 css.textContent = `
   .gto-card { margin: 8px 0; padding: 8px 10px; border: 1px solid rgba(96,165,250,.4); border-radius: 8px; background: rgba(96,165,250,.08); font-size: 13px; }
@@ -450,4 +548,23 @@ css.textContent = `
   .gto-review .mut { opacity: .75; font-size: 12px; }
 `;
 document.head.appendChild(css);
+
+/* CSS: review analysis panel styles (scoped to .pls review overlay) */
+const css2 = document.createElement("style");
+css2.textContent = `
+  .pls .analysis-head { display: flex; justify-content: space-between; align-items: baseline; margin: 10px 0 6px; font-size: 14px; }
+  .pls .analysis-head b { font-weight: 700; }
+  .pls .analysis-card { border: 1px solid rgba(255,255,255,.14); border-radius: 10px; padding: 10px 12px; margin: 6px 0; font-size: 13px; line-height: 1.5; }
+  .pls .analysis-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  @media (max-width: 600px){ .pls .analysis-grid { grid-template-columns: 1fr; } }
+  .pls .analysis-optimal { font-weight: 700; margin-bottom: 6px; }
+  .pls .analysis-muted { opacity: .72; font-size: 12px; }
+  .pls .analysis-note { font-size: 12px; opacity: .85; margin: 4px 0; padding: 4px 6px; background: rgba(255,255,255,.04); border-radius: 4px; }
+  .pls .prob-row { display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 4px 0; }
+  .pls .prob-row span { min-width: 46px; }
+  .pls .prob-track { flex: 1; height: 6px; background: rgba(255,255,255,.1); border-radius: 3px; overflow: hidden; }
+  .pls .prob-fill { height: 100%; background: #60a5fa; }
+  .pls .prob-row strong { min-width: 36px; text-align: right; }
+`;
+document.head.appendChild(css2);
 })();
