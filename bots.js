@@ -427,4 +427,50 @@ function postflop(i, p, S, skill){
  if(Math.random() < clamp(bl, 0, .92)){
   const bfr = (0.33 + Math.random()*0.4 + (river ? .15 : 0) + wt*.1)
               * (0.9 + 0.3*S.agg + 0.3*S.bluff);   // bluffers size up their bluffs
-  return ["raise", bet
+  return ["raise", betTo(i, bfr)];
+ }
+ return ["check", 0];
+}
+
+function decide(i){
+ const p = G.players[i];
+ const S = style(i);
+ const skill = difficulty();
+ const r = G.street === "Preflop" ? preflop(i, p, S, skill) : postflop(i, p, S, skill);
+ const toCall = callAmount(i);
+ if(toCall > 0 && r[0] === "check") return ["call", 0];
+ if(!toCall && (r[0] === "call" || r[0] === "fold")) return ["check", 0];
+ return r;
+}
+
+PL.oldBotDecision = botDecision;
+let _warned = false;
+botDecision = function(i){
+ const mark = r => {
+  if(r && (r[0] === "raise" || r[0] === "bet")){
+   const p = G.players[i];
+   if(p && p.mind) p.mind.aggrThisHand = true;
+  }
+  return r;
+ };
+ if(PL.useOld) return mark(PL.oldBotDecision(i));
+ try { return mark(decide(i)); }
+ catch(e){
+  if(!_warned){
+   _warned = true;
+   console.error("[bots] falling back to old bot — check game.js hooks:", e);
+  }
+  return mark(PL.oldBotDecision(i));
+ }
+};
+
+// NOTE: these now return hero equity against modeled opponent ranges
+// (not vs. random hands). Both args are Monte-Carlo trial counts.
+estimateEquity = function(t){ return rangeEquity(0, t); };
+analysisEquity = function(t){ return rangeEquity(0, t); };
+
+Object.assign(PL, {
+ chen, OPEN, shape, rangeEquity, model, style,
+ mind: i => G.players[i] && G.players[i].mind
+});
+})();
