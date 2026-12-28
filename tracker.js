@@ -238,6 +238,7 @@ function stateAt(h,s){
  return{folded,last,street,board:h.board.slice(0,{Preflop:0,Flop:3,Turn:4,River:5,End:h.board.length}[street]),pot:nx?nx.pot:(h.potEnd??nx?.pot??0)};
 }
 
+
 function decCard(h,d){
  const odds=d.tc/(d.pot+d.tc||1),fl=judge(h,d),bb=h.bb,
  nm={fold:"Fold",check:"Check",call:"Call",
@@ -275,29 +276,22 @@ function decCard(h,d){
 
  let gtoHTML = "";
 
-try {
-  gtoHTML = PL.GTO?.reviewAnalysisPanelHTML?.(h,d) || "";
-} catch(e) {
-  console.error("GTO review rendering failed:", e);
-}
-
-let gtoHTML = "";
-
-if (!PL.GTO) {
-  gtoHTML = `<div class="pcard">DEBUG: PL.GTO is not loaded.</div>`;
-} else if (typeof PL.GTO.reviewAnalysisPanelHTML !== "function") {
-  gtoHTML = `<div class="pcard">DEBUG: GTO renderer is missing.</div>`;
-} else {
-  try {
-    gtoHTML = PL.GTO.reviewAnalysisPanelHTML(h,d);
-    if (!gtoHTML) gtoHTML = `<div class="pcard">DEBUG: GTO renderer returned empty HTML.</div>`;
-  } catch(e) {
-    console.error("GTO error:", e);
-    gtoHTML = `<div class="pcard">DEBUG: GTO error — ${String(e.message)}</div>`;
+ try {
+  if (!PL.GTO) {
+   gtoHTML = `<div class="pcard">GTO module is not loaded.</div>`;
+  } else if (typeof PL.GTO.reviewAnalysisPanelHTML !== "function") {
+   gtoHTML = `<div class="pcard">GTO review renderer is missing.</div>`;
+  } else {
+   gtoHTML = PL.GTO.reviewAnalysisPanelHTML(h,d) || "";
   }
+ } catch(e) {
+  console.error("GTO review rendering failed:",e);
+  gtoHTML = `<div class="pcard">GTO analysis could not be rendered.</div>`;
+ }
+
+ return `<div class="pcard"><b>Your decision · ${d.s}</b><br>${body}</div>` + gtoHTML;
 }
 
-return `<div class="pcard"><b>Your decision · ${d.s}</b><br>${body}</div>` + gtoHTML;
 function replay(h){
  const A=h.acts,S=stateAt(h,step),c=h.ct0||[],mx=Math.max(0,...c),bbS=c.findIndex(x=>x>0&&x===mx),sbS=c.findIndex((x,i)=>x>0&&i!==bbS),end=step>=A.length;
  const seats=h.names.map((n,i)=>{
