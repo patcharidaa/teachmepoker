@@ -357,9 +357,14 @@ function mount(){
  $i("plScope").onchange=e=>{scope=e.target.value;draw()};
  $i("plExport").onclick=()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(hands,null,1)],{type:"application/json"}));a.download="pocketlab-hands.json";a.click()};
  $i("plClear").onclick=()=>{if(confirm("Delete all saved hands?")){hands=[];sel=null;save();draw()}};
- const bar=document.querySelector(".top-actions");
- if(bar){const b=document.createElement("button");b.id="plHistory";b.textContent="History";b.onclick=()=>{tab="hands";openScreen()};bar.appendChild(b)}
- $i("reviewHand").onclick=()=>{
+ const historyButton=$i("plHistory");
+if(historyButton){
+ historyButton.onclick=()=>{
+  tab="hands";
+  openScreen();
+ };
+}
+  $i("reviewHand").onclick=()=>{
   if(!G.handOver){$("status").textContent="Finish the hand first, then review it.";return}
   tab="hands";const last=hands[hands.length-1];sel=last?last.id:null;step=0;openScreen();
  };
